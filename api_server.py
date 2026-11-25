@@ -9,6 +9,7 @@ import asyncio
 import os
 import re
 import sys
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -481,7 +482,6 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
 
     # 4. Clarification Wizard Mapping
     clarification = None
-    planner_state = raw_out.get("planner_state")
     choices = raw_out.get("choices") or []
 
     needs_clarify = False
@@ -490,6 +490,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
 
     if isinstance(planner_state, dict):
         intents = planner_state.get("intents") or []
+        global_opts = planner_state.get("clarification_options") or []
         pending_intents = [
             i for i in intents
             if isinstance(i, dict) and i.get("needs_clarification")
@@ -501,49 +502,60 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                 if not pending_intent_label:
                     pending_intent_label = pi_label
 
-                missing = [str(value).strip().lower() for value in (pi.get("missing_scope") or []) if str(value).strip()]
-                ambiguity = str(pi.get("ambiguity_type") or "").strip().lower()
-                option_specs: list[dict[str, Any]] = []
-                if any(value in {"document", "doc", "văn bản", "so_hieu"} for value in missing) or ambiguity in {"document", "doc"}:
-                    option_specs.append({
-                        "label": "Chọn số hiệu văn bản áp dụng",
-                        "requiresInput": True,
-                        "placeholder": "Nhập tên hoặc số hiệu văn bản (ví dụ: Luật Doanh nghiệp 59/2020/QH14, Nghị định 168/2025/NĐ-CP)...",
-                    })
-                if any(value in {"provision", "article", "clause", "điều khoản"} for value in missing) or ambiguity in {"provision", "article"}:
-                    option_specs.append({
-                        "label": "Nêu rõ Điều/Khoản/Điểm cần tra",
-                        "requiresInput": True,
-                        "placeholder": "Nhập cụ thể Điều, Khoản, Điểm cần tra cứu...",
-                    })
-                if any(value in {"tax_type", "taxpayer", "donation_type", "scope", "đối tượng", "subject", "phạm vi"} for value in missing) or ambiguity in {"scope", "taxpayer"}:
-                    option_specs.append({
-                        "label": "Nêu rõ sắc thuế và đối tượng áp dụng",
-                        "requiresInput": True,
-                        "placeholder": "Nhập sắc thuế và đối tượng áp dụng (ví dụ: Thuế GTGT, doanh nghiệp; hoặc Thuế TNCN, cá nhân)...",
-                    })
-                if any(value in {"date", "temporal", "time"} for value in missing) or ambiguity in {"temporal", "date"}:
-                    option_specs.append({
-                        "label": "Nêu rõ mốc thời gian cần áp dụng",
-                        "requiresInput": True,
-                        "placeholder": "Nhập ngày/tháng/năm áp dụng (ví dụ: ngày 01/07/2025)...",
-                    })
-                if not option_specs:
-                    option_specs.append({
-                        "label": "Nhập thông tin làm rõ cho ý này",
-                        "requiresInput": True,
-                        "placeholder": pi.get("clarification") or f"Nhập thông tin cụ thể cho ý: {pi_label}...",
-                    })
+                pi_opts = pi.get("clarification_options") or global_opts or []
+                if isinstance(pi_opts, list) and pi_opts:
+                    opts = [
+                        {
+                            "id": f"opt-{q_idx}-{index}",
+                            "label": str(opt_text).strip(),
+                        }
+                        for index, opt_text in enumerate(pi_opts, start=1)
+                        if str(opt_text).strip()
+                    ]
+                else:
+                    missing = [str(value).strip().lower() for value in (pi.get("missing_scope") or []) if str(value).strip()]
+                    ambiguity = str(pi.get("ambiguity_type") or "").strip().lower()
+                    option_specs: list[dict[str, Any]] = []
+                    if any(value in {"document", "doc", "văn bản", "so_hieu"} for value in missing) or ambiguity in {"document", "doc"}:
+                        option_specs.append({
+                            "label": "Chọn số hiệu văn bản áp dụng",
+                            "requiresInput": True,
+                            "placeholder": "Nhập tên hoặc số hiệu văn bản (ví dụ: Luật Doanh nghiệp 59/2020/QH14, Nghị định 168/2025/NĐ-CP)...",
+                        })
+                    if any(value in {"provision", "article", "clause", "điều khoản"} for value in missing) or ambiguity in {"provision", "article"}:
+                        option_specs.append({
+                            "label": "Nêu rõ Điều/Khoản/Điểm cần tra",
+                            "requiresInput": True,
+                            "placeholder": "Nhập cụ thể Điều, Khoản, Điểm cần tra cứu...",
+                        })
+                    if any(value in {"tax_type", "taxpayer", "donation_type", "scope", "đối tượng", "subject", "phạm vi"} for value in missing) or ambiguity in {"scope", "taxpayer"}:
+                        option_specs.append({
+                            "label": "Nêu rõ sắc thuế và đối tượng áp dụng",
+                            "requiresInput": True,
+                            "placeholder": "Nhập sắc thuế và đối tượng áp dụng (ví dụ: Thuế GTGT, doanh nghiệp; hoặc Thuế TNCN, cá nhân)...",
+                        })
+                    if any(value in {"date", "temporal", "time"} for value in missing) or ambiguity in {"temporal", "date"}:
+                        option_specs.append({
+                            "label": "Nêu rõ mốc thời gian cần áp dụng",
+                            "requiresInput": True,
+                            "placeholder": "Nhập ngày/tháng/năm áp dụng (ví dụ: ngày 01/07/2025)...",
+                        })
+                    if not option_specs:
+                        option_specs.append({
+                            "label": "Nhập thông tin làm rõ cho ý này",
+                            "requiresInput": True,
+                            "placeholder": pi.get("clarification") or f"Nhập thông tin cụ thể cho ý: {pi_label}...",
+                        })
 
-                opts = [
-                    {
-                        "id": f"opt-{q_idx}-{index}",
-                        "label": spec["label"],
-                        "requiresInput": spec["requiresInput"],
-                        "placeholder": spec["placeholder"],
-                    }
-                    for index, spec in enumerate(option_specs, start=1)
-                ]
+                    opts = [
+                        {
+                            "id": f"opt-{q_idx}-{index}",
+                            "label": spec["label"],
+                            "requiresInput": spec["requiresInput"],
+                            "placeholder": spec["placeholder"],
+                        }
+                        for index, spec in enumerate(option_specs, start=1)
+                    ]
                 opts.append({
                     "id": f"opt-{q_idx}-other",
                     "label": "Khác",
@@ -585,7 +597,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         "id": str(uuid.uuid4()),
         "role": "assistant",
         "content": answer_text,
-        "createdAt": int(asyncio.get_event_loop().time() * 1000),
+        "createdAt": int(time.time() * 1000),
         "trace": trace_steps,
         "evidences": evidences,
         "webContext": web_context,

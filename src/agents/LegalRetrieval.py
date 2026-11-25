@@ -1680,30 +1680,16 @@ class LegalRetrievalAgent:
             return evidences, graphiti_facts, 0.0
 
         rerank_fn = self.rerank_fn or self._default_rerank_fn()
-        if rerank_fn is None:
-            # Even without a reranker, bound the combined prompt evidence.
-            # Preserve exact user anchors first, then retain source order.
-            pinned = []
-            pinned_ids: set[str] = set()
-            for ev in evidences:
-                nid = getattr(ev, "node_id", None) or ""
-                if nid in anchor_node_ids and nid not in pinned_ids:
-                    pinned.append(ev)
-                    pinned_ids.add(nid)
-            remaining = max(0, self.top_k - len(pinned))
-            internal = []
-            graph = []
-            for ev in evidences:
-                nid = getattr(ev, "node_id", None) or ""
-                if nid not in pinned_ids and len(internal) + len(graph) < remaining:
-                    internal.append(ev)
-            for fact in graphiti_facts:
-                if len(internal) + len(graph) >= remaining:
-                    break
-                graph.append(fact)
-            return pinned + internal, graph, 0.0
-
         anchor_ids = set(anchor_node_ids or [])
+
+        if rerank_fn is None:
+            out_int = []
+            for idx, r in enumerate(evidences):
+                nid = str(getattr(r, "node_id", "") or "")
+                boost = 1.0 if nid in anchor_ids else 0.0
+                out_int.append((boost - idx * 0.001, idx, r))
+            out_int.sort(key=lambda x: x[0], reverse=True)
+            return [x[2] for x in out_int][: self.top_k], list(graphiti_facts or [])[: self.top_k], 0.0
 
         # Gom pool: mỗi item mang "_origin" để tách lại sau.
         pool: list[dict[str, Any]] = []
@@ -2878,7 +2864,6 @@ class LegalRetrievalAgent:
             item.setdefault("metadata", {})["intent_indices"] = prov.get(nid, [])
         legal_context = [e for e in all_evidence if e.get("evidence_class") == "legal_context"]
 
-        status_block = ""
         # Per-intent status is embedded only in that intent's section above.
         status_block = ""
         # X7: context_block DÃY ĐÃ ghép thủ công (header từng ý + OOD label)
@@ -3003,7 +2988,12 @@ class LegalRetrievalAgent:
                         section, intent_budget
                     )
                     local_primary = self._tag_evidence_group(intent_budget, "primary", "processed_kb")
-                    local_all = self._tag_evidence_group(intent_budget, "primary", "processed_kb")
+                    raw_ctx = context_by_intent.get(sub_q)
+                    ctx_facts = raw_ctx[1] if isinstance(raw_ctx, tuple) and len(raw_ctx) > 1 else []
+                    local_graphiti = self._tag_evidence_group(
+                        list(ctx_facts or []), "legal_context", "graphiti"
+                    )
+                    local_all = local_primary + local_graphiti
                     unsupported = (
                         self._unsupported_document_citations(section, local_all)
                         + self._unsupported_provision_citations(section, local_primary)

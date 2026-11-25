@@ -28,6 +28,7 @@ An toàn: không LLM (test NoLLM trả "") -> parse coverage lỗi -> coi
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Callable
 
@@ -38,6 +39,11 @@ try:
     from retrieval.QueryRefiner import parse_refiner_json
 except ImportError:
     from QueryRefiner import parse_refiner_json  # type: ignore
+
+try:
+    from .prompts import build_clarification_prompt
+except ImportError:
+    from prompts import build_clarification_prompt  # type: ignore
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +79,7 @@ _MULTI_INTENT_PATTERNS = [
     r"điều\s+\d+",
     r"(quy định|bao nhiêu|thế nào|khi nào|ai|đăng ký|nộp|phạt|mức|thời hạn|hiệu lực)",
     # Dấu tách ý rõ: "1)... 2)..." / "trước hết... sau đó..."
-    r"\d\)\s*.\{0,40}\d\)",
+    r"\d\)\s*.{0,40}\d\)",
 ]
 
 # Prompt kiểm tra độ phủ (cho Qwen local).
@@ -240,7 +246,7 @@ def is_multi_intent(question: str) -> bool:
         if re.search(r"\b(không|ai|se|bao nhiêu|thế nào|khi nào)\b", tail, re.I):
             hits += 1
     # Dấu tách ý rõ: "1)... 2)..." / "trước hết ... sau đó ..."
-    if re.search(r"\d\)\s*.\{0,40}\d\)", q, re.S):
+    if re.search(r"\d\)\s*.{0,40}\d\)", q, re.S):
         hits += 1
     if hits >= MIN_MULTI_SIGNALS:
         return True
@@ -329,197 +335,49 @@ class QueryDecomposer:
         self.clarify_question = clarify_question
         self.sub_query_rewriter = sub_query_rewriter
 
-    @staticmethod
-    def _single_intent_scope_hint(text: str) -> dict[str, Any] | None:
-        """Record a clarification hint for an intent missing document or essential scope."""
-        question = (text or "").strip()
-        if not question:
+    def _single_intent_scope_hint(self, question: str) -> str | None:
+        self._last_clarification_options: list[str] = []
+        q = (question or "").strip()
+        if not q:
             return None
-        has_provision = bool(re.search(
-            r"(?i)\b(?:điểm|khoản|điều)\s*[0-9]", question
-        ))
-        has_document = bool(extract_anchors(question).doc_numbers)
-        if has_provision and not has_document:
-            return {
-                "needs_clarification": True,
-                "ambiguity_type": "document",
-                "missing_scope": ["document"],
-                "clarification": (
-                    "Bạn muốn tra Điều/Khoản/Điểm này của văn bản nào? "
-                    "Vui lòng cho tên hoặc số hiệu văn bản."
-                ),
-            }
-        vague = bool(re.search(
-            r"(?i)^(?:cho tôi kết luận pháp lý cụ thể|hãy cho tôi kết luận pháp lý|"
-            r"kết luận pháp lý)\b",
-            question,
-        ))
-        if vague:
-            return {
-                "needs_clarification": True,
-                "ambiguity_type": "scope",
-                "missing_scope": ["scope"],
-                "clarification": (
-                    "Vui lòng nêu vấn đề pháp lý cụ thể, văn bản/điều khoản "
-                    "liên quan và dữ kiện vụ việc nếu có."
-                ),
-            }
 
-        # Open tax queries lacking both document anchor and tax/taxpayer scope
-        broad_tax_query = bool(re.search(
-            r"(?i)\b(?:nghĩa vụ\s+kê\s+khai\s+thuế|kê\s+khai\s+thuế|nộp\s+thuế|hoàn\s+thuế|"
-            r"miễn\s+thuế|giảm\s+thuế|thuế\s+suất|đóng\s+góp\s+từ\s+thiện)\b",
-            question,
-        ))
-        if broad_tax_query and not has_document:
-            missing: list[str] = []
-            if not re.search(
-                r"(?i)(?:thuế\s+(?:TNCN|TNDN|GTGT|môn\s+bài|tiêu\s+thụ\s+đặc\s+biệt|"
-                r"xuất\s+nhập\s+khẩu|thu\s+nhập\s+cá\s+nhân|thu\s+nhập\s+doanh\s+nghiệp|"
-                r"giá\s+trị\s+gia\s+tăng)|GTGT|TNDN|TNCN)",
-                question,
-            ):
-                missing.append("tax_type")
-            if not re.search(
-                r"(?i)(?:cá\s+nhân|doanh\s+nghiệp|công\s+ty|hộ\s+kinh\s+doanh|tổ\s+chức|người\s+nộp\s+thuế)",
-                question,
-            ):
-                missing.append("taxpayer")
-            if re.search(r"(?i)(?:đóng\s+góp\s+từ\s+thiện|khoản\s+từ\s+thiện)", question) and not re.search(
-                r"(?i)(?:ủng\s+hộ|quyên\s+góp|từ\s+thiện\s+(?:cho|tại|đến)\s+\w+)", question
-            ):
-                missing.append("donation_type")
-            if missing:
-                labels = {
-                    "tax_type": "sắc thuế (ví dụ: thuế GTGT, TNDN, TNCN)",
-                    "taxpayer": "đối tượng nộp thuế (doanh nghiệp, hộ kinh doanh hay cá nhân)",
-                    "donation_type": "loại khoản đóng góp",
-                }
-                return {
-                    "needs_clarification": True,
-                    "ambiguity_type": "scope",
-                    "missing_scope": missing,
-                    "clarification": "Vui lòng nêu rõ "
-                        + " và ".join(labels[item] for item in missing) + ".",
-                }
-
-        # Open enterprise registration queries lacking both document anchor and enterprise type
-        broad_enterprise_query = bool(re.search(
-            r"(?i)\b(?:điều\s+kiện\s+đăng\s+ký\s+doanh\s+nghiệp|thủ\s+tục\s+đăng\s+ký\s+doanh\s+nghiệp|"
-            r"thủ\s+tục\s+thành\s+lập\s+doanh\s+nghiệp|hồ\s+sơ\s+đăng\s+ký\s+doanh\s+nghiệp)\b",
-            question,
-        ))
-        if broad_enterprise_query and not has_document:
-            has_subject = bool(re.search(
-                r"(?i)(?:TNHH|trách\s+nhiệm\s+hữu\s+hạn|cổ\s+phần|tư\s+nhân|hợp\s+danh|hộ\s+kinh\s+doanh|chi\s+nhánh|văn\s+phòng\s+đại\s+diện)",
-                question,
-            ))
-            if not has_subject:
-                return {
-                    "needs_clarification": True,
-                    "ambiguity_type": "scope",
-                    "missing_scope": ["subject", "document"],
-                    "clarification": (
-                        "Bạn muốn tra cứu cho loại hình doanh nghiệp nào "
-                        "(công ty TNHH, công ty cổ phần, doanh nghiệp tư nhân...) "
-                        "hoặc theo văn bản cụ thể nào?"
-                    ),
-                }
-        return None
-        """Record a clarification hint for an intent missing document or essential scope."""
-        question = (text or "").strip()
-        if not question:
+        # Lọc rẻ: câu đã có số hiệu văn bản hoặc Điều/Khoản cụ thể -> không cần hỏi lại
+        if re.search(
+            r"\b\d{1,5}/\d{4}/(?:QH\d+|NĐ-CP|TT-[A-Z0-9-]+|UBTVQH\d+)\b|\b(?:Điều|Khoản|Điểm)\s+\d+",
+            q,
+            re.IGNORECASE,
+        ):
             return None
-        has_provision = bool(re.search(
-            r"(?i)\b(?:điểm|khoản|điều)\s*[0-9]", question
-        ))
-        has_document = bool(extract_anchors(question).doc_numbers)
-        if has_provision and not has_document:
-            return {
-                "needs_clarification": True,
-                "ambiguity_type": "document",
-                "missing_scope": ["document"],
-                "clarification": (
-                    "Bạn muốn tra Điều/Khoản/Điểm này của văn bản nào? "
-                    "Vui lòng cho tên hoặc số hiệu văn bản."
-                ),
-            }
-        vague = bool(re.search(
-            r"(?i)^(?:cho tôi kết luận pháp lý cụ thể|hãy cho tôi kết luận pháp lý|"
-            r"kết luận pháp lý)\b",
-            question,
-        ))
-        if vague:
-            return {
-                "needs_clarification": True,
-                "ambiguity_type": "scope",
-                "missing_scope": ["scope"],
-                "clarification": (
-                    "Vui lòng nêu vấn đề pháp lý cụ thể, văn bản/điều khoản "
-                    "liên quan và dữ kiện vụ việc nếu có."
-                ),
-            }
 
-        # Open tax obligation / declaration / rate / exemption queries lacking both doc anchor and tax/taxpayer scope
-        broad_tax_query = bool(re.search(
-            r"(?i)\b(?:nghĩa vụ\s+kê\s+khai\s+thuế|kê\s+khai\s+thuế|nộp\s+thuế|hoàn\s+thuế|"
-            r"miễn\s+thuế|giảm\s+thuế|thuế\s+suất|đóng\s+góp\s+từ\s+thiện)\b",
-            question,
-        ))
-        if broad_tax_query and not has_document:
-            missing: list[str] = []
-            if not re.search(
-                r"(?i)(?:thuế\s+(?:TNCN|TNDN|GTGT|môn\s+bài|tiêu\s+thụ\s+đặc\s+biệt|"
-                r"xuất\s+nhập\s+khẩu|thu\s+nhập\s+cá\s+nhân|thu\s+nhập\s+doanh\s+nghiệp|"
-                r"giá\s+trị\s+gia\s+tăng)|GTGT|TNDN|TNCN)",
-                question,
-            ):
-                missing.append("tax_type")
-            if not re.search(
-                r"(?i)(?:cá\s+nhân|doanh\s+nghiệp|công\s+ty|hộ\s+kinh\s+doanh|tổ\s+chức|người\s+nộp\s+thuế)",
-                question,
-            ):
-                missing.append("taxpayer")
-            if re.search(r"(?i)(?:đóng\s+góp\s+từ\s+thiện|khoản\s+từ\s+thiện)", question) and not re.search(
-                r"(?i)(?:ủng\s+hộ|quyên\s+góp|từ\s+thiện\s+(?:cho|tại|đến)\s+\w+)", question
-            ):
-                missing.append("donation_type")
-            if missing:
-                labels = {
-                    "tax_type": "sắc thuế (ví dụ: thuế GTGT, TNDN, TNCN)",
-                    "taxpayer": "đối tượng nộp thuế (doanh nghiệp, hộ kinh doanh hay cá nhân)",
-                    "donation_type": "loại khoản đóng góp",
-                }
-                return {
-                    "needs_clarification": True,
-                    "ambiguity_type": "scope",
-                    "missing_scope": missing,
-                    "clarification": "Vui lòng nêu rõ "
-                        + " và ".join(labels[item] for item in missing) + ".",
-                }
+        # Giao cho LLM (Luna) tự phân tích xem câu hỏi có thiếu thông tin trọng yếu không
+        if self.llm is not None and getattr(self.llm, "name", "") not in ("none", ""):
+            try:
+                _sp = getattr(self.llm, "set_purpose", None)
+                if callable(_sp):
+                    _sp("clarification")
+                raw = self.llm.complete(build_clarification_prompt(q))
+                m = re.search(r"\{.*\}", raw or "", re.S)
+                if m:
+                    data = json.loads(m.group(0))
+                    if not bool(data.get("needs_clarification")):
+                        return None
+                    asked = str(data.get("question") or "").strip()
+                    opts = data.get("options")
+                    if isinstance(opts, list):
+                        self._last_clarification_options = [
+                            str(x).strip() for x in opts if str(x).strip()
+                        ][:4]
+                    if asked:
+                        return asked
+            except Exception:
+                pass
 
-        # Open enterprise registration / establishment queries lacking both doc anchor and enterprise type
-        broad_enterprise_query = bool(re.search(
-            r"(?i)\b(?:điều\s+kiện\s+đăng\s+ký\s+doanh\s+nghiệp|thủ\s+tục\s+đăng\s+ký\s+doanh\s+nghiệp|"
-            r"thủ\s+tục\s+thành\s+lập\s+doanh\s+nghiệp|hồ\s+sơ\s+đăng\s+ký\s+doanh\s+nghiệp)\b",
-            question,
-        ))
-        if broad_enterprise_query and not has_document:
-            has_subject = bool(re.search(
-                r"(?i)(?:TNHH|trách\s+nhiệm\s+hữu\s+hạn|cổ\s+phần|tư\s+nhân|hợp\s+danh|hộ\s+kinh\s+doanh|chi\s+nhánh|văn\s+phòng\s+đại\s+diện)",
-                question,
-            ))
-            if not has_subject:
-                return {
-                    "needs_clarification": True,
-                    "ambiguity_type": "scope",
-                    "missing_scope": ["subject", "document"],
-                    "clarification": (
-                        "Bạn muốn tra cứu cho loại hình doanh nghiệp nào "
-                        "(công ty TNHH, công ty cổ phần, doanh nghiệp tư nhân...) "
-                        "hoặc theo văn bản cụ thể nào?"
-                    ),
-                }
+        # Fallback khi không có LLM (test NoLLM) hoặc LLM lỗi
+        if len(q.split()) <= 6:
+            return (
+                "Bạn vui lòng nêu rõ hơn tình huống cụ thể, loại hình doanh nghiệp "
+                "hoặc sắc thuế đang quan tâm để hệ thống tra cứu chính xác?"
+            )
         return None
     def rewrite_clarified_intent(
         self,
@@ -648,7 +506,13 @@ class QueryDecomposer:
                     "normalized_target_date": constraint.get("normalized_target_date") if constraint else None,
                     "temporal_constraint_source": constraint.get("temporal_constraint_source") if constraint else None,
                 })
-            return {"planned": True, "status": "planned", "clarification_round": 0, "intents": intents}
+            return {
+            "planned": True,
+            "status": "planned",
+            "clarification_round": 0,
+            "intents": intents,
+            "clarification_options": getattr(self, "_last_clarification_options", []),
+        }
 
         parts = [
             part.strip(" ,;:-")
@@ -701,13 +565,19 @@ class QueryDecomposer:
                 "source_clause": part,
                 "is_out_of_domain": is_ood,
                 "needs_clarification": bool(hint),
-                "clarification": str((hint or {}).get("clarification") or ""),
-                "ambiguity_type": str((hint or {}).get("ambiguity_type") or ""),
-                "missing_scope": list((hint or {}).get("missing_scope") or []),
+                "clarification": str(hint or ""),
+                "ambiguity_type": "",
+                "missing_scope": [],
                 "temporal_expression": "",
                 "temporal_constraint": parse_temporal_constraint(part),
             })
-        return {"planned": True, "status": "planned", "clarification_round": 0, "intents": intents}
+        return {
+            "planned": True,
+            "status": "planned",
+            "clarification_round": 0,
+            "intents": intents,
+            "clarification_options": getattr(self, "_last_clarification_options", []),
+        }
     @staticmethod
     def _is_actionable_subquestion(part: str) -> bool:
         """A split fragment usable as an independent retrieval target."""
@@ -770,7 +640,11 @@ class QueryDecomposer:
             # Only the genuinely missing intents are flagged for clarification.
             hint = self._single_intent_scope_hint(part)
             if hint and not is_ood:
-                intent.update(hint)
+                intent["needs_clarification"] = True
+                intent["clarification"] = hint
+                opts = getattr(self, "_last_clarification_options", [])
+                if opts:
+                    intent["clarification_options"] = opts
             intents.append(intent)
         return {
             "planned": True,
@@ -801,8 +675,17 @@ class QueryDecomposer:
         # deferred to the per-intent loop, which evaluates each sub-question.
         hint = self._single_intent_scope_hint(question)
         if hint and not is_multi_intent(question):
-            fallback[0].update(hint)
-            return {"planned": True, "status": "single_intent", "intents": fallback}
+            fallback[0]["needs_clarification"] = True
+            fallback[0]["clarification"] = hint
+            opts = getattr(self, "_last_clarification_options", [])
+            if opts:
+                fallback[0]["clarification_options"] = opts
+            return {
+                "planned": True,
+                "status": "single_intent",
+                "intents": fallback,
+                "clarification_options": opts,
+            }
         if not self.should_check(question):
             return {"planned": False, "status": "single_intent", "intents": fallback}
 
@@ -994,11 +877,8 @@ CÂU HỎI:
             if scope_hint and not is_out_of_domain and not is_time_comparison:
                 if not needs:
                     needs = True
-                    clarification = scope_hint["clarification"]
-                if not ambiguity_type:
-                    ambiguity_type = str(scope_hint.get("ambiguity_type") or "")
-                if not missing_scope:
-                    missing_scope = list(scope_hint.get("missing_scope") or [])
+                    clarification = scope_hint
+                hint_opts = getattr(self, "_last_clarification_options", [])
             temporal_constraint = normalized_time
             intents.append({
                 "intent_id": str(raw.get("intent_id") or f"intent-{intent_number}"),
@@ -1010,6 +890,7 @@ CÂU HỎI:
                 "is_out_of_domain": is_out_of_domain,
                 "needs_clarification": needs,
                 "clarification": clarification if needs else "",
+                "clarification_options": getattr(self, "_last_clarification_options", []),
                 "ambiguity_type": ambiguity_type,
                 "missing_scope": missing_scope,
                 "temporal_expression": temporal_expression or str(
@@ -1026,7 +907,13 @@ CÂU HỎI:
                 return rule_plan
             return {"planned": True, "status": "invalid_plan", "intents": fallback,
                     "planner_diagnostic": {"raw_output": safe_output}}
-        return {"planned": True, "status": "planned", "clarification_round": 0, "intents": intents}
+        return {
+            "planned": True,
+            "status": "planned",
+            "clarification_round": 0,
+            "intents": intents,
+            "clarification_options": getattr(self, "_last_clarification_options", []),
+        }
 
     def fill(
         self,

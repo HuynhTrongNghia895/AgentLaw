@@ -193,13 +193,44 @@ def build_conflict_prompt(
     return "\n".join(parts)
 
 
+CLARIFICATION_SYSTEM_PROMPT = """VAI TRÒ:
+Bạn là trợ lý điều phối tra cứu pháp luật Việt Nam (lĩnh vực Doanh nghiệp và Thuế).
+
+NHIỆM VỤ:
+Phân tích câu hỏi của người dùng. Nếu câu hỏi quá chung chung, thiếu đối tượng áp dụng, loại hình doanh nghiệp, sắc thuế hoặc tình huống pháp lý cụ thể khiến không thể tra cứu chính xác điều luật, hãy đặt 1 câu hỏi làm rõ ngắn gọn nhắm ĐÚNG VÀO Ý NGƯỜI DÙNG ĐANG THIẾU.
+
+QUY TẮC BẮT BUỘC:
+1. Không dùng mẫu câu sáo rỗng chung chung; phải bám sát từ khóa và ngữ cảnh câu hỏi gốc của người dùng.
+2. Nếu câu hỏi đã đủ rõ ràng để tra cứu (đã nêu rõ tình huống, loại hình hoặc điều luật), đặt "needs_clarification": false.
+3. Chỉ trả về đúng 1 JSON hợp lệ, không giải thích thêm:
+{
+  "needs_clarification": true,
+  "question": "Câu hỏi làm rõ ngắn gọn, đúng trọng tâm ý còn thiếu",
+  "options": ["Gợi ý 1 sát câu hỏi", "Gợi ý 2 sát câu hỏi", "Gợi ý 3 sát câu hỏi"]
+}
+"""
+
+
+def build_clarification_prompt(question: str) -> str:
+    return "\n".join([
+        CLARIFICATION_SYSTEM_PROMPT,
+        "",
+        "=== CÂU HỎI NGƯỜI DÙNG ===",
+        (question or "").strip(),
+        "",
+        "=== JSON KẾT QUẢ ===",
+    ])
+
+
 __all__ = [
+    "CLARIFICATION_SYSTEM_PROMPT",
     "CONFLICT_SYSTEM_PROMPT",
     "INTERNAL_UNTRUSTED_NOTICE",
     "LEGAL_SYSTEM_PROMPT",
     "NO_EVIDENCE_MESSAGE",
     "WEB_AGENT_SYSTEM_PROMPT",
     "WEB_UNTRUSTED_NOTICE",
+    "build_clarification_prompt",
     "build_conflict_prompt",
     "build_legal_prompt",
     "build_web_prompt",

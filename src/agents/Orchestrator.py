@@ -991,7 +991,6 @@ class Orchestrator:
                 _field(internal, "metadata", {}) or {}, "planner_audit"
             ),
             "per_intent": per_intent_output,
-            "claim_evidence_review": _field(internal_metadata, "claim_evidence_review"),
             "version_resolution": _field(
                 _field(internal, "metadata", {}) or {}, "version_resolution"
             ),
@@ -1003,10 +1002,8 @@ class Orchestrator:
             "intent_results": state.intent_results,
             "claim_evidence_review": (
                 state.claim_evidence_review
-                or _field(
-                    _field(internal, "metadata", {}) or {},
-                    "claim_evidence_review",
-                )
+                or _field(internal_metadata, "claim_evidence_review")
+                or {}
             ),
             "web_available": (
                 all(result.available is not False for _, _, result in state.web_results)

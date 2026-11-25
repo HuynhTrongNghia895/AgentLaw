@@ -265,7 +265,10 @@ class WebSearchAgent:
             if source.authority_tier == "official":
                 try:
                     raw = (self.source_fetcher or self._fetch_source_text)(source.url)
-                    source_text = html_to_text(raw) if "<" in raw and ">" in raw else raw
+                    if isinstance(raw, bytes):
+                        raw = raw.decode("utf-8", errors="replace")
+                    raw_str = str(raw or "")
+                    source_text = html_to_text(raw_str) if "<" in raw_str and ">" in raw_str else raw_str
                     source.source_text = source_text[:MAX_SOURCE_TEXT_CHARS]
                     source.full_text_fetched = bool(source_text) and len(source_text) <= MAX_SOURCE_TEXT_CHARS
                     source.fetch_status = (
