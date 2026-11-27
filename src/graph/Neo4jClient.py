@@ -11,6 +11,7 @@ lỗi MÔ TẢ RÕ (không fake kết quả rỗng).
 """
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -46,13 +47,18 @@ class Neo4jClient:
         from neo4j import GraphDatabase  # type: ignore[import-not-found]
 
         load_dotenv(PROJECT_ROOT / ".env")
-        self._driver = GraphDatabase.driver(
-            uri or _env("NEO4J_URI", "bolt://localhost:7687"),
-            auth=(
-                username or _env("NEO4J_USERNAME", "neo4j"),
-                password or _env("NEO4J_PASSWORD", ""),
-            ),
+        self._ping_ok_until: float = 0.0
+        driver_uri = uri or _env("NEO4J_URI", "bolt://localhost:7687")
+        auth = (
+            username or _env("NEO4J_USERNAME", "neo4j"),
+            password or _env("NEO4J_PASSWORD", ""),
         )
+        try:
+            self._driver = GraphDatabase.driver(
+                driver_uri, auth=auth, connection_timeout=3.0
+            )
+        except TypeError:
+            self._driver = GraphDatabase.driver(driver_uri, auth=auth)
 
     # -- Lifecycle ---------------------------------------------------------
 
@@ -61,8 +67,10 @@ class Neo4jClient:
         try:
             with self._driver.session() as session:
                 session.run("RETURN 1")
+            self._ping_ok_until = time.monotonic() + 30.0
             return True
         except Exception:
+            self._ping_ok_until = 0.0
             return False
 
     def close(self) -> None:
@@ -77,6 +85,8 @@ class Neo4jClient:
     # -- Query helpers (data thật từ graph, không suy diễn) ---------------
 
     def _require_ready(self) -> None:
+        if time.monotonic() < self._ping_ok_until:
+            return
         if not self.ping():
             raise GraphNotReady()
 
@@ -96,9 +106,20 @@ class Neo4jClient:
         self, query: str, **params: Any
     ) -> list[dict[str, Any]]:
         self._require_ready()
+        runtime = None
+        started = time.perf_counter()
+        try:
+            from agents.tracing import current_runtime_trace
+            runtime = current_runtime_trace()
+        except Exception:
+            pass
         with self._driver.session() as session:
             result = session.run(query, **params)
-            return [dict(record) for record in result]
+            out = [dict(record) for record in result]
+        if runtime is not None:
+            runtime.event("neo4j_query", status="ok", result_count=len(out),
+                          duration_ms=int((time.perf_counter() - started) * 1000))
+        return out
 
     def amendments_of(
         self,

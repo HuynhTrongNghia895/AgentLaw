@@ -171,6 +171,31 @@ def test_vbpl_json_ld_and_next_payload_are_decoded_for_extraction():
     assert relation["to_document"] == "168/2025/NĐ-CP"
 
 
+def test_web_search_always_runs_summary_and_marks_admissibility(monkeypatch):
+    monkeypatch.setenv("WEB_SUMMARY_ENABLED", "false")
+
+    class StubLLM:
+        name = "stub"
+        def set_purpose(self, purpose):
+            assert purpose == "web_summary"
+        def complete(self, _prompt):
+            return "fixture summary"
+
+    class SearchClient:
+        def search(self, **_kwargs):
+            return {"results": [{
+                "title": "Nghị định 296/2026/NĐ-CP",
+                "url": "https://vbpl.vn/van-ban/296",
+                "content": "Nghị định này có hiệu lực thi hành từ ngày 23 tháng 7 năm 2026.",
+            }]}
+
+    agent = WebSearchAgent(api_key="fixture", llm=StubLLM(), source_fetcher=lambda _url: "Nghị định này có hiệu lực thi hành từ ngày 23 tháng 7 năm 2026.")
+    agent._client = SearchClient()
+    returned = agent.run("Nghị định 296/2026/NĐ-CP hiện còn hiệu lực không?")
+    assert returned.summary == "fixture summary"
+    assert returned.sources[0].admissibility_status == "admissible"
+
+
 def test_web_summary_is_optional_and_does_not_replace_structured_extraction(monkeypatch):
     from agents.WebSearchAgent import WebSearchAgent, WebResult, WebSource
 
@@ -180,10 +205,10 @@ def test_web_summary_is_optional_and_does_not_replace_structured_extraction(monk
         name = "stub"
 
         def set_purpose(self, purpose):
-            raise AssertionError(f"summary should be skipped: {purpose}")
+            assert purpose == "web_summary"
 
         def complete(self, _prompt):
-            raise AssertionError("summary LLM should not run")
+            return "fixture summary"
 
     agent = WebSearchAgent(api_key="fixture", llm=StubLLM())
     class SearchClient:

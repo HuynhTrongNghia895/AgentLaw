@@ -189,16 +189,16 @@ def _extract_web_points(source: dict[str, Any]) -> list[str]:
 
         for item in (extraction.get("provisions") or extraction.get("clauses") or extraction.get("excerpts") or [])[:3]:
             text_val = item.get("text") if isinstance(item, dict) else str(item)
-            clean_val = clean_technical_artifacts(str(text_val or ""))
-            if clean_val and clean_val not in points:
+            clean_val = clean_technical_artifacts(re.sub(r"<[^>]+>", " ", str(text_val or "")))
+            if clean_val and clean_val.upper() not in {"AMENDS", "GUIDES", "MIXED"} and clean_val not in points:
                 points.append(clean_val[:260] + ("…" if len(clean_val) > 260 else ""))
 
     if not points:
-        raw_content = clean_technical_artifacts(str(source.get("content") or ""))
+        raw_content = clean_technical_artifacts(re.sub(r"<[^>]+>", " ", str(source.get("content") or "")))
         sentences = [
             s.strip()
             for s in re.split(r"(?<=[.!?])\s+|\n+", raw_content)
-            if len(s.strip()) >= 25
+            if len(s.strip()) >= 25 and s.strip().upper() not in {"AMENDS", "GUIDES", "MIXED"}
         ]
         for sent in sentences[:3]:
             points.append(sent[:260] + ("…" if len(sent) > 260 else ""))
@@ -284,12 +284,33 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         or metadata.get("ood")
         or retrieval_status in {"ABSTAIN", "INSUFFICIENT", "OOD"}
     )
+    ans_lower = answer_text.lower()
+    if (
+        ("không tìm thấy đủ căn cứ pháp lý trong dữ liệu hiện có" in ans_lower and len(answer_text) < 160)
+        or ("hiện chưa tìm thấy đủ căn cứ pháp lý" in ans_lower and "chưa thể đưa ra kết luận" in ans_lower)
+    ):
+        abstained = True
     planner_state = raw_out.get("planner_state") or {}
-    pending_intents = [
+    all_intents = [
         i for i in (planner_state.get("intents") or [])
-        if isinstance(i, dict) and i.get("needs_clarification")
+        if isinstance(i, dict)
     ]
-    if pending_intents:
+    pending_intents = [
+        i for i in all_intents
+        if i.get("needs_clarification")
+        and not i.get("is_out_of_domain")
+        and str(i.get("triage") or "").upper() != "OUT_OF_DOMAIN"
+    ]
+    # Chỉ xóa evidence khi không có ý nào trả lời được (tất cả đều cần làm rõ hoặc OOD)
+    if pending_intents and (
+        not all_intents
+        or all(
+            i.get("needs_clarification")
+            or i.get("is_out_of_domain")
+            or str(i.get("triage") or "").upper() == "OUT_OF_DOMAIN"
+            for i in all_intents
+        )
+    ):
         abstained = True
 
     if abstained:
@@ -307,6 +328,16 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
     evidences = []
     citations = []
 
+    def _dedupe_key(item: dict[str, Any], ev_type: str) -> tuple:
+        meta = item.get("metadata") or {}
+        return (
+            ev_type,
+            str(item.get("node_id") or ""),
+            str(meta.get("so_hieu") or item.get("so_hieu") or ""),
+            str(meta.get("dieu") or item.get("dieu") or ""),
+            str(meta.get("khoan") or item.get("khoan") or ""),
+        )
+
     def process_evidence_item(item: dict[str, Any], ev_type: str, index: int):
         node_id = str(item.get("node_id") or f"{ev_type}-{index}")
         citation_raw = item.get("citation") or item.get("so_hieu") or "Văn bản nội bộ"
@@ -323,9 +354,12 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         if khoan:
             title_parts.append(f"Khoản {khoan}")
         if not title_parts:
-            title_parts.append(citation_clean)
+            clean_title = re.sub(r"^-\s*(AMENDS|GUIDES|MODIFIES|SUPPLEMENTS)\s*:\s*", "", citation_clean, flags=re.I).strip()
+            title_parts.append(clean_title)
 
         title = " - ".join(title_parts) if len(title_parts) > 1 else title_parts[0]
+        if ev_type == "context":
+            so_hieu = re.sub(r"^(?:Sửa đổi,\s*bổ sung|Hướng dẫn)\s*:\s*", "", str(so_hieu), flags=re.I).strip()
         excerpt_raw = item.get("text") or item.get("excerpt")
         excerpt_available = bool(str(excerpt_raw or "").strip())
         excerpt = clean_technical_artifacts(str(excerpt_raw or ""))
@@ -363,7 +397,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                     "title": title_value,
                     "citation": title_value if relation_type else "",
                     "excerpt": None,
-                    "relationType": relation_type,
+                    "relationType": "Sửa đổi, bổ sung" if relation_type.upper() == "AMENDS" else relation_type,
                     "effectiveDate": None,
                 }
             elif isinstance(rel, dict):
@@ -386,7 +420,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                     "title": clean_technical_artifacts(str(title_value).strip()),
                     "citation": clean_technical_artifacts(str(citation_value).strip()),
                     "excerpt": clean_technical_artifacts(str(excerpt_value).strip()) or None,
-                    "relationType": relation_type,
+                    "relationType": "Sửa đổi, bổ sung" if relation_type.upper() == "AMENDS" else relation_type,
                     "effectiveDate": rel.get("effectiveDate") or rel.get("effective_date") or rel.get("valid_at"),
                 }
             else:
@@ -428,12 +462,15 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         }
         citations.append(citation_obj)
 
+    seen_evidence: set[tuple] = set()
     for i, p_item in enumerate(raw_primary):
-        if isinstance(p_item, dict):
+        if isinstance(p_item, dict) and _dedupe_key(p_item, "primary") not in seen_evidence:
+            seen_evidence.add(_dedupe_key(p_item, "primary"))
             process_evidence_item(p_item, "primary", i)
 
     for j, c_item in enumerate(raw_context):
-        if isinstance(c_item, dict):
+        if isinstance(c_item, dict) and _dedupe_key(c_item, "context") not in seen_evidence:
+            seen_evidence.add(_dedupe_key(c_item, "context"))
             process_evidence_item(c_item, "context", j)
 
     # Dedicated webContext extraction block
@@ -490,10 +527,13 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
 
     if isinstance(planner_state, dict):
         intents = planner_state.get("intents") or []
-        global_opts = planner_state.get("clarification_options") or []
+        global_opts = planner_state.get("clarification_options") or planner_state.get("options") or []
         pending_intents = [
             i for i in intents
-            if isinstance(i, dict) and i.get("needs_clarification")
+            if isinstance(i, dict)
+            and i.get("needs_clarification")
+            and not i.get("is_out_of_domain")
+            and str(i.get("triage") or "").upper() != "OUT_OF_DOMAIN"
         ]
         if pending_intents:
             needs_clarify = True
@@ -502,7 +542,12 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                 if not pending_intent_label:
                     pending_intent_label = pi_label
 
-                pi_opts = pi.get("clarification_options") or global_opts or []
+                pi_opts = (
+                    pi.get("clarification_options")
+                    or pi.get("options")
+                    or global_opts
+                    or []
+                )
                 if isinstance(pi_opts, list) and pi_opts:
                     opts = [
                         {
@@ -622,6 +667,14 @@ async def chat_endpoint(request: ChatRequest):
 
     clean_ctx = (request.conversationContext or "").strip()
 
+    request_id = uuid.uuid4().hex
+    runtime_trace = None
+    trace_token = None
+    if os.getenv("AGENTLAW_RUNTIME_TRACE", "false").strip().lower() in {"1", "true", "yes", "on"}:
+        from agents.tracing import RuntimeTrace, set_runtime_trace
+        runtime_trace = RuntimeTrace(request_id)
+        trace_token = set_runtime_trace(runtime_trace)
+    started = time.perf_counter()
     try:
         raw_result = await asyncio.to_thread(
             orch.run,
@@ -637,6 +690,10 @@ async def chat_endpoint(request: ChatRequest):
             status_code=500,
             detail="Lỗi trong quá trình xử lý suy luận pháp lý.",
         )
+    finally:
+        if trace_token is not None:
+            from agents.tracing import reset_runtime_trace
+            reset_runtime_trace(trace_token)
 
     chat_message = map_orchestrator_output(raw_result, request.message, clean_ctx)
 
@@ -655,6 +712,8 @@ async def chat_endpoint(request: ChatRequest):
         "conversationContext": updated_context,
         "plannerState": raw_result.get("planner_state"),
     }
+    if runtime_trace is not None:
+        response_payload["runtimeTrace"] = runtime_trace.summary()
 
     return JSONResponse(content=jsonable_encoder(response_payload))
 

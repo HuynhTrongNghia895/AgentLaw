@@ -166,14 +166,24 @@ def _explicit_doc_numbers(
 ) -> list[str]:
     """Số hiệu vb user nêu RÕ trong câu hỏi.
 
-    Chuẩn hoá qua registry (tiền tố 'số/năm'). VB KHÔNG có trong
-    registry (vd R3 '999/2030/QH16') VẪN được giữ (dạng '999/2030')
-    để caller đánh dấu UNRESOLVED — không tự drop vb chết. Trả [] nếu
-    câu không có số hiệu (vd R6/R8)."""
+    Chuẩn hoá qua registry (tiền tố 'số/năm' hoặc '(loại vb) (số) N' khớp
+    duy nhất trên registry). VB KHÔNG có trong registry (vd R3 '999/2030/QH16')
+    VẪN được giữ (dạng '999/2030') để caller đánh dấu UNRESOLVED — không tự drop vb chết.
+    """
     out: list[str] = []
     for num, year in _RE_DOC_EXPLICIT.findall(query or ""):
         so = _vb_in_registry(f"{num}/{year}", registry)
         so = so or f"{num}/{year}"  # giữ vb không có trong registry
+        if so not in out:
+            out.append(so)
+    try:
+        from QueryUnderstanding import resolve_doc_candidates_from_registry
+    except ImportError:
+        from retrieval.QueryUnderstanding import resolve_doc_candidates_from_registry
+    type_num_resolved, _ = resolve_doc_candidates_from_registry(
+        query or "", list(registry.keys())
+    )
+    for so in type_num_resolved:
         if so not in out:
             out.append(so)
     return out

@@ -1,27 +1,15 @@
-"""QueryRefiner (P7 X3) — hỏi lại user khi câu hỏi chưa đủ thông tin.
+"""QueryRefiner — Chuẩn hóa câu hỏi, lọc OOD và gợi ý làm rõ từ KG/Registry.
 
-Bối cảnh (ý thầy): "Khi user hỏi vào, mình cho nó hỏi kĩ lại, xong khi
-nó có đủ thông tin nó sẽ tạo một câu hỏi lại cho hệ thống để hiểu rõ,
-rồi đưa câu trả lời."
-
-Thiết kế HYBRID (rule-based trước, LLM chỉ khi thật sự cần):
-
-    Câu hỏi vào
-       ├── GREETING  (rule) -> chào + hỏi cần tra gì -> DỪNG, KHÔNG search
-       ├── CLEARED   (rule) -> đã có anchor đủ -> chuẩn hóa -> thả vào
-       │                          pipeline, KHÔNG gọi LLM (giữ fast-track
-       │                          nhanh, không tốn token)
-       └── VAGUE     (LLM)  -> hỏi lại KÈM LỰA CHỌN đóng; sau khi user
-                              chọn -> viết lại thành câu chuẩn
-
-Vì sao rule trước:
-  - "Chào bạn" / "Xin chào" là câu hỏi rác -> search là lãng phí.
-  - Câu đã có số hiệu + điều là câu ĐÃ đủ thông tin -> hỏi lại là làm
-    khó chịu user + làm mất lợi thế fast-track (0 embedding).
-  - Chỉ câu MƠ HỒ mới cần LLM suy nghĩ xem còn thiếu gì.
-
-LLM ở đây là Qwen chạy LOCAL (Ollama) -> không tốn tiền, chỉ tốn thời
-gian. Nguyên tắc: KHÔNG bịa số hiệu văn bản không có trong input.
+Nguyên tắc:
+  1. Nhận diện nhanh lời chào (GREETING) và câu ngoài phạm vi (OUT_OF_DOMAIN)
+     bằng rule tất định — tuyệt đối không bật ClarificationWizard cho OOD.
+  2. Không dùng LLM tự ý viết lại/chèn số hiệu văn bản vào câu hỏi gốc để
+     tránh lệch anchor hoặc bịa số hiệu.
+  3. Nếu câu đơn có Điều/Khoản/Điểm nhưng thiếu số hiệu văn bản, tự tra nhanh
+     KgAccess / DocumentRegistry để đưa đúng các văn bản chứa điều khoản đó
+     vào menu lựa chọn (thay vì bốc mù 5 văn bản đầu danh sách).
+  4. Câu nhiều ý (multi-intent) được chuyển thẳng cho QueryDecomposer.plan()
+     để phân loại Triage độc lập từng ý.
 """
 
 from __future__ import annotations
@@ -31,250 +19,304 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-try:
-    from .QueryUnderstanding import (
-        QueryUnderstanding,
-        extract_anchors,
-        understand,
-    )
-except ImportError:
-    from QueryUnderstanding import (  # type: ignore
-        QueryUnderstanding,
-        extract_anchors,
-        understand,
+from retrieval.QueryUnderstanding import RE_DOC_NUMBER, extract_anchors
+
+GREETING_REPLY = (
+    "Xin chào! Tôi là trợ lý tra cứu pháp luật Việt Nam (lĩnh vực Doanh nghiệp và Thuế). "
+    "Bạn muốn tra cứu quy định, thủ tục hay văn bản pháp luật nào?"
 )
 
+OOD_REPLY = (
+    "Nội dung bạn hỏi nằm ngoài phạm vi hỗ trợ tra cứu pháp luật doanh nghiệp "
+    "và thuế Việt Nam của hệ thống."
+)
 
-# ---------------------------------------------------------------------------
-# Kết quả refine
-# ---------------------------------------------------------------------------
+GREETING_PATTERNS = [
+    r"^\s*(?:xin\s+)?chào(?:\s+(?:bạn|bot|trợ\s*lý|ai|ad|admin|shop|anh|chị|em))?\s*[!?.~]*\s*$",
+    r"^\s*(?:hello|hi|hey|alo|helo|hế\s*lô)(?:\s+(?:bạn|bot|trợ\s*lý|ai|ad|admin))?\s*[!?.~]*\s*$",
+    r"^\s*(?:bạn\s+)?(?:là\s+ai|làm\s+được\s+gì|giúp\s+gì\s+được(?:\s+cho\s+tôi)?|có\s+thể\s+giúp\s+gì)\s*[?!.]*\s*$",
+    r"^\s*(?:cảm\s+ơn|thanks|thank\s+you)(?:\s+(?:bạn|nhiều|nhé|nha))?\s*[!?.]*\s*$",
+    r"^\s*(?:tạm\s+biệt|bye|goodbye)\s*[!?.]*\s*$",
+]
 
-KIND_GREETING = "greeting"
-KIND_CLEARED = "cleared"
-KIND_VAGUE = "vague"
+OOD_PATTERNS = [
+    r"\b(?:thời\s+tiết|dự\s+báo\s+thời\s+tiết|nhiệt\s+độ|mưa\s+nắng)\b",
+    r"\b(?:bóng\s+đá|tỷ\s+số|world\s+cup|ngoại\s+hạng\s+anh|champions\s+league)\b",
+    r"\b(?:nấu\s+ăn|công\s+thức\s+món|món\s+ngon|ẩm\s+thực)\b",
+    r"\b(?:xem\s+bói|tử\s+vi|cung\s+hoàng\s+đạo|xổ\s+số|vietlott)\b",
+    r"\b(?:giá\s+vàng|tỷ\s+giá\s+ngoại\s+tệ|chứng\s+khoán\s+hôm\s+nay|coin|bitcoin)\b",
+    r"(?:ngoài\s+phạm\s+vi\s+pháp\s+luật|out\s+of\s+domain)",
+]
 
-# Trần mềm số lượt hỏi lại (quyết định #7)
-MAX_CLARIFY_ROUNDS = 3
+# Chỉ coi là đã nêu rõ tên văn bản khi gọi đúng tên đạo luật cụ thể (không tính "luật thuế" chung chung)
+SPECIFIC_NAMED_LAW_HINTS = [
+    r"\bluật\s+doanh\s+nghiệp\b",
+    r"\bluật\s+đầu\s+tư\b",
+    r"\bluật\s+quản\s+lý\s+thuế\b",
+    r"\bluật\s+thuế\s+giá\s+trị\s+gia\s+tăng\b",
+    r"\bluật\s+thuế\s+gtgt\b",
+    r"\bluật\s+thuế\s+thu\s+nhập\s+doanh\s+nghiệp\b",
+    r"\bluật\s+thuế\s+tndn\b",
+    r"\bluật\s+thuế\s+thu\s+nhập\s+cá\s+nhân\b",
+    r"\bluật\s+thuế\s+tncn\b",
+    r"\bluật\s+thuế\s+tiêu\s+thụ\s+đặc\s+biệt\b",
+    r"\bluật\s+thuế\s+xuất\s+khẩu\b",
+    r"\bluật\s+hỗ\s+trợ\s+doanh\s+nghiệp\s+nhỏ\s+và\s+vừa\b",
+    r"\bbộ\s+luật\s+lao\s+động\b",
+    r"\bbộ\s+luật\s+dân\s+sự\b",
+]
 
 
 @dataclass
 class RefineResult:
-    """Kết quả của 1 lượt refine."""
+    """Kết quả phân loại và làm rõ truy vấn."""
 
-    kind: str                      # greeting | cleared | vague
-    question: str = ""             # câu đã chuẩn hóa (dùng cho pipeline)
-    answer: str = ""               # trả lời trực tiếp (greeting) - không search
-    follow_up: str = ""            # câu hỏi lại cho user
+    status: str  # "GREETING" | "OUT_OF_DOMAIN" | "CLEARED" | "VAGUE"
+    refined_query: str = ""
+    follow_up: str = ""
     choices: list[str] = field(default_factory=list)
-    missing: list[str] = field(default_factory=list)
-    legal_group: str | None = None
-    intent: str | None = None
-    confidence: float = 0.0
-    source: str = "rule"           # rule | llm
-    raw: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def is_greeting(self) -> bool:
-        return self.kind == KIND_GREETING
-
-    @property
-    def is_cleared(self) -> bool:
-        return self.kind == KIND_CLEARED
-
-    @property
-    def needs_clarification(self) -> bool:
-        """Có cần hỏi lại user không (dừng pipeline)?"""
-        return self.kind == KIND_GREETING or (
-            self.kind == KIND_VAGUE and bool(self.follow_up)
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "kind": self.kind,
-            "question": self.question,
-            "answer": self.answer,
-            "follow_up": self.follow_up,
-            "choices": self.choices,
-            "missing": self.missing,
-            "legal_group": self.legal_group,
-            "intent": self.intent,
-            "confidence": round(self.confidence, 4),
-            "source": self.source,
-        }
-
-
-# ---------------------------------------------------------------------------
-# Rule-based (không tốn LLM)
-# ---------------------------------------------------------------------------
-
-# Câu chào: chỉ khớp khi câu NGẮN và toàn là lời chào -> không nhầm với
-# câu hỏi thật có chứa từ "chào" (vd "chào mừng doanh nghiệp mới").
-GREETING_PATTERNS = (
-    r"^\s*(xin\s+)?chào\b(\s+(bạn|anh|chị|em|ad))?[\s!.?]*$",
-    r"^\s*hello\b(\s+(there|you))?[\s!.?]*$",
-    r"^\s*hi\b[\s!.?]*$",
-    r"^\s*(cảm ơn|thank you|thanks)\b[\s!.?]*$",
-    r"^\s*tôi cần tra cứu\b",
-    r"^\s*(giúp tôi tra cứu|tra cứu giúp tôi)\b",
-)
-
-GREETING_REPLY = (
-    "Xin chào! Tôi có thể tra cứu pháp luật Việt Nam cho bạn. "
-    "Bạn muốn tra vấn vấn đề gì?"
-)
 
 
 def is_greeting(question: str) -> bool:
-    """Câu này có phải lời chào / câu mở đầu không?"""
-    q = (question or "").strip().lower()
+    """Nhận diện nhanh lời chào xã giao."""
+    q = (question or "").strip()
+    if not q or len(q) > 80:
+        return False
+    return any(re.match(pat, q, re.IGNORECASE) for pat in GREETING_PATTERNS)
+
+
+def is_out_of_domain(question: str) -> bool:
+    """Nhận diện nhanh câu hỏi đơn ngoài phạm vi pháp luật doanh nghiệp/thuế."""
+    q = (question or "").strip()
     if not q:
         return False
-    return any(re.match(p, q) for p in GREETING_PATTERNS)
+    anchors = extract_anchors(q)
+    if anchors.doc_numbers or anchors.articles or anchors.clauses or anchors.points:
+        return False
+    if re.search(
+        r"\b(?:luật|nghị\s+định|thông\s+tư|nghị\s+quyết|quyết\s+định|thuế|doanh\s+nghiệp|công\s+ty|hộ\s+kinh\s+doanh|điều\s+khoản|pháp\s+luật)\b",
+        q,
+        re.IGNORECASE,
+    ):
+        return False
+    return any(re.search(pat, q, re.IGNORECASE) for pat in OOD_PATTERNS)
 
 
-def has_sufficient_anchor(u: QueryUnderstanding) -> bool:
-    """Câu hỏi đã đủ tọa độ để tra KG tất định chưa?
-
-    Đủ = có số hiệu văn bản VÀ có điều (hoặc khoản/điểm).
-    """
-    a = u.anchors
-    return bool(a.doc_numbers) and bool(
-        a.articles or a.clauses or a.points
-    )
+def _has_specific_named_law(question: str) -> bool:
+    q = (question or "").strip()
+    return any(re.search(pat, q, re.IGNORECASE) for pat in SPECIFIC_NAMED_LAW_HINTS)
 
 
-# ---------------------------------------------------------------------------
-# Prompt cho LLM (chỉ dùng cho câu mơ hồ)
-# ---------------------------------------------------------------------------
+def _normalize_doc_prefixes(so_hieu: str) -> list[str]:
+    raw = str(so_hieu or "").strip()
+    if not raw:
+        return []
+    base = re.sub(r"[^0-9A-Za-zÀ-ỹĐđ]+", "_", raw).strip("_")
+    ascii_d = base.replace("Đ", "D").replace("đ", "d")
+    return list(dict.fromkeys([base, ascii_d]))
 
-REFINER_SYSTEM_PROMPT = """\
-Bạn là trợ lý pháp lý Việt Nam. Nhiệm vụ: đánh giá câu hỏi của người dùng
-về luật và, nếu câu hỏi còn MƠ HỒ, soạn câu hỏi làm rõ KÈM CÁC LỰA CHỌN
-đóng để người dùng chỉ cần chọn số thứ tự.
 
-NGUYÊN TẮC TUYỆT ĐỐI:
-1. TUYỆT ĐỐI KHÔNG bịa số hiệu văn bản. Chỉ được dùng số hiệu xuất hiện
-   trong danh sách VĂN BẢN CÓ SẴN được cung cấp. Nếu không chắc, để
-   doc_numbers rỗng.
-2. Trả lời DUY NHẤT bằng 1 JSON hợp lệ, không thêm chữ nào khác.
-3. Lựa chọn phải CỤ THỂ và HỮU HẠN (3-5 lựa chọn). Khi câu hỏi thiếu
-   thông tin (chưa rõ văn bản nào), mỗi lựa chọn nêu dạng:
-   "số hiệu văn bản – phạm vi/mô tả ngắn" (dùng mô tả trong ngoặc của
-   danh sách VĂN BẢN CÓ SẴN) để người dùng KHÔNG rành luật vẫn chọn
-   được. Không để lựa chọn chỉ là số hiệu trần, không hỏi chung chung
-   kiểu "bạn muốn hỏi gì".
-4. Nếu câu hỏi đã đủ rõ (có số hiệu/điều, hoặc đã nêu rõ loại thuế và
-   nội dung) -> kind = "cleared", viết lại câu hỏi đầy đủ, không hỏi lại.
-5. Không hỏi chọn văn bản chỉ vì người dùng chưa nêu số hiệu nếu chủ đề và
-   việc cần tra đã rõ; chuyển câu hỏi để retrieval tìm căn cứ phù hợp.
-6. Nếu câu hỏi ngoài phạm vi pháp luật nhưng đã rõ (ví dụ hỏi thời tiết),
-   không hỏi làm rõ nội dung đó; giữ nguyên câu hỏi để retrieval phân loại OOD.
-7. Nếu thực sự thiếu dữ kiện, liệt kê tất cả dữ kiện thiết yếu còn thiếu
-   trong cùng một câu hỏi lại, không hỏi từng dữ kiện đã có.
+def parse_refiner_json(raw: str) -> dict[str, Any] | None:
+    """Trích xuất JSON an toàn từ đầu ra LLM (bỏ qua block <think> hoặc markdown)."""
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = re.sub(
+        r"<think\b[^>]*>.*?</think\s*>",
+        "",
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    ).strip()
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
 
-JSON cần đúng các trường sau:
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _extract_doc_tokens(text: str) -> set[str]:
+    tokens = {d.upper() for d in extract_anchors(text).doc_numbers}
+    for m in RE_DOC_NUMBER.finditer(text or ""):
+        tokens.add(m.group(1).upper())
+    return tokens
+
+
+def _filter_choices_against_allowed(
+    choices: list[str],
+    allowed_documents: list[str] | None = None,
+) -> list[str]:
+    """Lọc lựa chọn gợi ý, chặn triệt để số hiệu văn bản bịa không có trong kho."""
+    cleaned = [str(c).strip() for c in (choices or []) if str(c).strip()]
+    if not cleaned:
+        return []
+    if not allowed_documents:
+        return cleaned[:5]
+
+    allowed_doc_nums: set[str] = set()
+    allowed_titles: list[str] = []
+    for doc in allowed_documents:
+        doc_str = str(doc).strip()
+        if not doc_str:
+            continue
+        allowed_doc_nums |= _extract_doc_tokens(doc_str)
+        allowed_titles.append(doc_str.casefold())
+
+    valid: list[str] = []
+    for choice in cleaned:
+        choice_docs = _extract_doc_tokens(choice)
+        if choice_docs:
+            # Nếu gợi ý có số hiệu văn bản -> mọi số hiệu phải tồn tại trong allowed_documents
+            if choice_docs.issubset(allowed_doc_nums):
+                valid.append(choice)
+            continue
+
+        # Gợi ý mô tả phạm vi/tên văn bản không kèm số hiệu -> yêu cầu độ dài đủ nghĩa
+        c_low = choice.casefold()
+        if len(c_low) >= 8 and (
+            any(c_low in title for title in allowed_titles)
+            or not re.search(r"\b(?:luật|nghị\s+định|thông\s+tư|nghị\s+quyết|quyết\s+định)\b", c_low)
+        ):
+            valid.append(choice)
+
+    return valid[:5]
+
+
+_CLARIFY_ONLY_PROMPT = """\
+VAI TRÒ:
+Bạn là trợ lý phân loại mức độ rõ ràng của câu hỏi tra cứu pháp luật Việt Nam
+(chuyên sâu lĩnh vực Doanh nghiệp và Thuế).
+
+NHIỆM VỤ:
+Đánh giá câu hỏi ngắn bên dưới thuộc trạng thái nào:
+1. "OUT_OF_DOMAIN": Ngoài phạm vi pháp luật doanh nghiệp và thuế Việt Nam.
+2. "CLEARED": Thuộc phạm vi doanh nghiệp/thuế và đã đủ rõ tình huống/chủ thể/thủ tục để tra cứu.
+3. "VAGUE": Thuộc phạm vi doanh nghiệp/thuế nhưng thiếu dữ kiện trọng yếu nên cần hỏi lại 1 câu ngắn gọn.
+
+QUY TẮC BẮT BUỘC:
+- Nếu "OUT_OF_DOMAIN": đặt "question": "" và "options": [].
+- Nếu "VAGUE": chỉ chọn văn bản trong DANH SÁCH VĂN BẢN CÓ SẴN nếu gợi ý tên văn bản; tuyệt đối không tự bịa số hiệu văn bản.
+- Không viết lại câu hỏi; chỉ trả về DUY NHẤT 1 JSON hợp lệ:
 {
-  "kind": "cleared" | "vague",
-  "question": "câu hỏi đã chuẩn hóa, đầy đủ, dùng để tra cứu",
-  "legal_group": "doanh_nghiep" | "thue_gtgt" | "thue_tndn" | "quan_ly_thue" | null,
-  "intent": "tra_cuu" | "hieu_luc" | "time_travel" | "so_sanh" | "chinh_xac",
-  "missing": ["danh sách thông tin còn thiếu"],
-  "choices": ["lựa chọn 1", "lựa chọn 2", "lựa chọn 3"],
-  "clarifying_question": "câu hỏi làm rõ (chỉ khi kind = vague)",
-  "confidence": 0.0
+  "status": "CLEARED" | "VAGUE" | "OUT_OF_DOMAIN",
+  "question": "",
+  "options": []
 }
 """
 
 
-def build_refiner_prompt(
-    question: str,
-    allowed_documents: list[str],
-    user_answer: str = "",
-    conversation_context: str = "",
-) -> str:
-    """Dựng prompt cho LLM refine.
-
-    `conversation_context`: lược sử các lượt hội thoại trước (agent
-    STATELESS — không tự nhớ; người gọi truyền lại ở mỗi lượt). Rỗng
-    -> prompt y hệt trước đây (đường 1 lượt không đổi).
-    """
-    docs = "\n".join(f"- {d}" for d in allowed_documents) or "- (không có)"
-    parts = [
-        REFINER_SYSTEM_PROMPT,
-        "",
-        "=== VĂN BẢN CÓ SẴN (số hiệu – phạm vi) ===",
-        docs,
-        "",
-        "=== CÂU HỎI CỦA NGƯỜI DÙNG ===",
-        question.strip(),
-    ]
-    if user_answer:
-        parts += [
-            "",
-            "=== NGƯỜI DÙNG ĐÃ TRẢ LỜI ===",
-            user_answer.strip(),
-            "",
-            "Dựa trên câu trả lời trên, hãy viết lại câu hỏi đầy đủ và "
-            "chọn kind phù hợp.",
-        ]
-    if conversation_context:
-        parts += [
-            "",
-            "=== LƯỢC SỬ HỘI THOẠI TRƯỚC ĐÓ ===",
-            conversation_context.strip(),
-            "",
-            "Dùng lược sử để KHÔNG hỏi lại thông tin người dùng đã cung "
-            "cấp và giữ đúng ngữ cảnh các lượt trước.",
-        ]
-    parts += ["", "=== JSON ==="]
-    return "\n".join(parts)
-
-
-def parse_refiner_json(raw: str) -> dict[str, Any] | None:
-    """Parse JSON từ output LLM (chịu được ```json fence + text thừa)."""
-    if not raw:
-        return None
-    text = re.sub(r"<think\b[^>]*>.*?</think\s*>", "", raw,
-                  flags=re.IGNORECASE | re.DOTALL).strip()
-    # Bóc fence ```json ... ```
-    m = re.search(r"```(?:json)?\s*(.+?)```", text, re.DOTALL)
-    if m:
-        text = m.group(1).strip()
-    decoder = json.JSONDecoder()
-    for start, char in enumerate(text):
-        if char != "{":
-            continue
-        try:
-            obj, _end = decoder.raw_decode(text[start:])
-        except (json.JSONDecodeError, ValueError):
-            continue
-        if isinstance(obj, dict):
-            return obj
-    return None
-
-
-# ---------------------------------------------------------------------------
-# Refiner
-# ---------------------------------------------------------------------------
-
 class QueryRefiner:
-    """Hỏi lại + chuẩn hóa câu hỏi trước khi vào pipeline.
-
-    Args:
-        llm: BaseLLM (Qwen local). None -> chỉ chạy rule-based (không hỏi
-            lại được câu mơ hồ, vẫn trả lời bằng pipeline).
-        allowed_documents: số hiệu văn bản được phép nhắc (chống bịa).
-    """
+    """Bộ tiền xử lý truy vấn an toàn, không làm sai lệch anchor văn bản."""
 
     def __init__(
         self,
         llm: Any | None = None,
         allowed_documents: list[str] | None = None,
+        kg: Any | None = None,
     ) -> None:
         self.llm = llm
-        self.allowed_documents = allowed_documents or []
+        self.allowed_documents = list(allowed_documents or [])
+        self._kg = kg
 
-    # -- Rule ------------------------------------------------------------
+    def _get_kg(self) -> Any | None:
+        if self._kg is not None:
+            return self._kg
+        for mod_path in ("graph.kg.access", "graph.kg"):
+            try:
+                mod = __import__(mod_path, fromlist=["KgAccess"])
+                kg_cls = getattr(mod, "KgAccess", None)
+                if callable(kg_cls):
+                    self._kg = kg_cls()
+                    return self._kg
+            except Exception:
+                continue
+        return None
+
+    def lookup_docs_with_article(
+        self, articles: list[str], clauses: list[str] | None = None
+    ) -> list[str]:
+        """Tra nhanh trong KgAccess/DocumentRegistry các văn bản thực sự có Điều/Khoản này."""
+        if not articles:
+            return []
+        target_art = str(articles[0]).strip()
+        target_clause = str(clauses[0]).strip() if clauses else ""
+        if not target_art:
+            return []
+
+        kg = self._get_kg()
+        try:
+            from graph.kg.loader import load_registry
+            registry = load_registry()
+        except Exception:
+            registry = {}
+
+        if kg is None:
+            return []
+
+        finder = getattr(kg, "find_documents_by_article", None)
+        if callable(finder):
+            try:
+                found = finder(target_art) or []
+                return [str(x).strip() for x in found if str(x).strip()][:5]
+            except Exception:
+                pass
+
+        nodes_container = (
+            getattr(kg, "nodes", None)
+            or getattr(getattr(kg, "graph", None), "nodes", None)
+            or getattr(getattr(kg, "_graph", None), "nodes", None)
+        )
+        get_node = getattr(kg, "get_node", None)
+
+        def _node_exists(node_id: str) -> bool:
+            if nodes_container is not None and node_id in nodes_container:
+                return True
+            if callable(get_node):
+                try:
+                    return get_node(node_id) is not None
+                except Exception:
+                    return False
+            return False
+
+        matched: list[str] = []
+        for so_hieu, meta in registry.items():
+            prefixes = _normalize_doc_prefixes(so_hieu)
+            hit = False
+            for prefix in prefixes:
+                art_node = f"{prefix}_D{target_art}"
+                clause_node = f"{art_node}_K{target_clause}" if target_clause else ""
+                if (clause_node and _node_exists(clause_node)) or _node_exists(art_node):
+                    hit = True
+                    break
+                if nodes_container is not None and any(
+                    str(nid).startswith(f"{art_node}_") for nid in nodes_container
+                ):
+                    hit = True
+                    break
+            if hit:
+                ten = str(meta.get("ten_van_ban") or meta.get("nhom_pl") or "").strip()
+                label = f"{so_hieu} – {ten}" if ten and so_hieu not in ten else (ten or so_hieu)
+                matched.append(label)
+
+        return matched[:5]
+
+    @staticmethod
+    def _is_multi_intent(question: str) -> bool:
+        try:
+            from retrieval.QueryDecomposer import is_multi_intent
+            return is_multi_intent(question)
+        except Exception:
+            return bool(re.search(r";|\bvà\b|\bcũng như\b", question or "", re.IGNORECASE))
 
     def refine(
         self,
@@ -282,242 +324,127 @@ class QueryRefiner:
         user_answer: str = "",
         conversation_context: str = "",
     ) -> RefineResult:
-        """Refine 1 câu hỏi.
-
-        `user_answer` = câu user đã chọn/trả lời.
-        `conversation_context` = lược sử hội thoại các lượt trước (agent
-        STATELESS: chính người gọi truyền lại). Rỗng -> hành vi cũ y nguyên.
-        """
+        """Phân loại & làm rõ câu hỏi mà không làm biến dạng số hiệu/điều khoản."""
         q = (question or "").strip()
+        ans = (user_answer or "").strip()
 
-        # 1) Lời chào / câu mở đầu -> dừng, không search.
-        if not user_answer and is_greeting(q):
+        if not q:
             return RefineResult(
-                kind=KIND_GREETING,
-                answer=GREETING_REPLY,
-                follow_up="Bạn muốn tra vấn vấn đề pháp lý nào?",
-                source="rule",
+                status="VAGUE",
+                follow_up="Bạn muốn tra cứu vấn đề pháp lý nào?",
             )
 
-        # 2) Câu đã đủ thông tin -> chuẩn hóa, KHÔNG gọi LLM.
-        #    Có lược sử hội thoại -> BỎ qua shortcut (cho LLM xem ngữ
-        #    cảnh trước, tránh hỏi lại cái user đã cung cấp ở lượt trước).
-        if not user_answer and not conversation_context:
-            u = understand(q)
-            if has_sufficient_anchor(u):
-                return RefineResult(
-                    kind=KIND_CLEARED,
-                    question=q,
-                    legal_group=u.legal_group,
-                    intent=u.intent,
-                    confidence=1.0,
-                    source="rule",
-                )
-
-        # 3) Cần LLM để biết còn thiếu gì (câu mơ hồ / có ngữ cảnh).
-        return self._refine_with_llm(q, user_answer, conversation_context)
-
-    # -- F4a/F4b: guard menu hỏi-lại (không bịa vb, buộc hỏi khi thiếu vb) --
-
-    def _valid_doc_numbers(self) -> list[str]:
-        """F4b: số hiệu vb CÓ THẬT, trích từ danh sách vb có sẵn (registry).
-
-        Dùng để rã soát menu: chỉ giữ lựa chọn có chứa số hiệu này. Danh
-        sách rỗng (chưa nối registry) -> trả [] -> không rã soát (degrade
-        an toàn, đường cũ không đổi).
-        """
-        out: list[str] = []
-        for doc in self.allowed_documents:
-            m = re.match(
-                r"\d{1,3}/\d{4}/(?:QH\d{1,2}|NĐ-?CP)", str(doc).strip(), re.I
-            )
-            if m:
-                out.append(m.group(0))
-        return out
-
-    def _fallback_doc_choices(self, question: str) -> list[str]:
-        """F4a: menu fallback khi câu thiếu số hiệu vb (buộc HỎI, không bịa).
-
-        Chọn tối đa 5 vb từ `allowed_documents` (vb CÓ SẴN — bao giờ cũng
-        thật), ưu tiên vb có tên/dạng gần nghĩa với câu hỏi (keyword
-        overlap), tie-break theo thứ tự danh sách. Danh sách rỗng -> []
-        (giữ degrade, không crash, không bịa).
-        """
-        docs = [str(d).strip() for d in self.allowed_documents if str(d).strip()]
-        if not docs:
-            return []
-        toks = set(re.findall(r"[a-zà-ỹ\w]{3,}", (question or "").lower()))
-        scored: list[tuple[int, int, str]] = []
-        for i, doc in enumerate(docs):
-            low = doc.lower()
-            overlap = sum(1 for t in toks if t in low)
-            scored.append((-overlap, i, doc))
-        scored.sort()
-        return [s[2] for s in scored[:5]]
-
-    # -- LLM -------------------------------------------------------------
-
-    def _refine_with_llm(
-        self,
-        question: str,
-        user_answer: str,
-        conversation_context: str = "",
-    ) -> RefineResult:
-        if self.llm is None:
-            # Không có LLM -> trả về câu gốc, để pipeline tự xử lý
-            # (không hỏi lại, không chặn user).
-            u = understand(question)
+        # 1. Lời chào xã giao
+        if not ans and is_greeting(q):
             return RefineResult(
-                kind=KIND_CLEARED,
-                question=question,
-                legal_group=u.legal_group,
-                intent=u.intent,
-                confidence=0.5,
-                source="rule",
+                status="GREETING",
+                follow_up=GREETING_REPLY,
             )
 
-        prompt = build_refiner_prompt(
-            question,
-            self.allowed_documents,
-            user_answer,
-            conversation_context=conversation_context,
-        )
-        try:
-            _sp = getattr(self.llm, "set_purpose", None)
-            if _sp:
-                _sp("refiner")
-            raw = self.llm.complete(prompt)
-        except Exception:
-            u = understand(question)
+        # 2. Người dùng đã trả lời làm rõ -> ghép nguyên vẹn ngữ cảnh, không để LLM tự sửa anchor
+        if ans:
+            merged = f"{q} (Thông tin bổ sung: {ans})"
             return RefineResult(
-                kind=KIND_CLEARED,
-                question=question,
-                legal_group=u.legal_group,
-                intent=u.intent,
-                confidence=0.5,
-                source="rule",
+                status="CLEARED",
+                refined_query=merged,
             )
 
-        data = parse_refiner_json(raw)
-        if not data:
-            u = understand(question)
+        # 3. Câu đa ý -> chuyển thẳng cho QueryDecomposer.plan() tách Triage từng ý
+        if self._is_multi_intent(q):
             return RefineResult(
-                kind=KIND_CLEARED,
-                question=question,
-                legal_group=u.legal_group,
-                intent=u.intent,
-                confidence=0.5,
-                source="rule",
+                status="CLEARED",
+                refined_query=q,
             )
 
-        kind = str(data.get("kind") or KIND_VAGUE).strip()
-        if kind not in (KIND_CLEARED, KIND_VAGUE):
-            kind = KIND_VAGUE
+        # 4. Câu đơn ngoài phạm vi pháp luật -> trả OUT_OF_DOMAIN, không hỏi lại
+        if is_out_of_domain(q):
+            return RefineResult(
+                status="OUT_OF_DOMAIN",
+                refined_query=q,
+                follow_up=OOD_REPLY,
+                choices=[],
+            )
 
-        choices = [
-            str(c).strip()
-            for c in (data.get("choices") or [])
-            if str(c).strip()
-        ][:5]
-        missing = [
-            str(m).strip()
-            for m in (data.get("missing") or [])
-            if str(m).strip()
-        ]
+        # 5. Kiểm tra anchor điều khoản / số hiệu văn bản bằng extract_anchors chuẩn
+        anchors = extract_anchors(q)
+        has_provision = bool(anchors.articles or anchors.clauses or anchors.points)
+        has_doc = bool(anchors.doc_numbers) or _has_specific_named_law(q)
 
-        q_new = str(data.get("question") or "").strip() or question
-        follow_up = str(data.get("clarifying_question") or "").strip()
+        if has_provision and not has_doc:
+            kg_choices = self.lookup_docs_with_article(anchors.articles, anchors.clauses)
+            art_label = f"Điều {anchors.articles[0]}" if anchors.articles else "điều khoản này"
+            return RefineResult(
+                status="VAGUE",
+                follow_up=f"Bạn muốn tra cứu {art_label} của văn bản pháp luật nào?",
+                choices=kg_choices,
+            )
 
-        # F4b: rã soát MENU — giữ chỉ lựa chọn MỌI số hiệu vb trong đó đều
-        # THẬT (nằm trong danh sách vb có sẵn). LLM hallucinate "48/2025/QH15"
-        # (registry chỉ có 48/2024) -> bị loại. Trích số hiệu bằng regex (khớp
-        # đúng cách grader chấm), KHÔNG dùng substring (tránh false khi số
-        # bịa chứa số thật làm tiền tố). Lựa chọn mô tả thuần (không có số
-        # hiệu vb) -> giữ nguyên. Danh sách vb có sẵn rỗng -> không rã soát
-        # (đường degrade an toàn, không crash, không cắt oan).
-        valid_docs = self._valid_doc_numbers()
-        if valid_docs:
-            # So khớp KHÔNG phân biệt hoa thường (LLM có thể viết qh15).
-            valid_set = {v.upper() for v in valid_docs}
-            choices = [
-                c for c in choices
-                if not any(
-                    m.upper() not in valid_set
-                    for m in re.findall(
-                        r"\d{1,4}/\d{4}/[A-ZĐ0-9]+(?:-[A-ZĐ0-9]+)?",
-                        c,
-                        re.I,
+        if has_doc or has_provision:
+            return RefineResult(
+                status="CLEARED",
+                refined_query=q,
+            )
+
+        # 6. Câu ngắn, không có anchor cụ thể -> hỏi LLM phân loại (chỉ lấy câu hỏi + options, giữ nguyên query)
+        if self.llm is not None and getattr(self.llm, "name", "") not in ("none", ""):
+            try:
+                setter = getattr(self.llm, "set_purpose", None)
+                if callable(setter):
+                    setter("query_refine")
+                docs_block = ""
+                if self.allowed_documents:
+                    docs_block = (
+                        "\n=== DANH SÁCH VĂN BẢN CÓ SẴN ===\n"
+                        + "\n".join(f"- {d}" for d in self.allowed_documents)
                     )
-                )
-            ]
-
-        # LLM nói "cleared" nhưng câu vẫn mơ hồ (không có lựa chọn và
-        # không có câu hỏi làm rõ) -> tin rule: nếu câu đã đủ anchor thì
-        # cleared, ngược lại vague.
-        #
-        # CHỈ áp ở lượt ĐẦU. Nếu user đã trả lời (user_answer) thì
-        # KHÔNG hỏi lại nữa (trần 3 lượt) — tin LLM, câu đã đủ ý.
-        if kind == KIND_CLEARED and not choices and not user_answer:
-            u = understand(q_new)
-            if not has_sufficient_anchor(u):
-                kind = KIND_VAGUE
-                # F4a: câu có Điều/Khoản NHƯNG thiếu số hiệu vb (vd S3
-                # "Điều 2...người nộp thuế" — "người nộp thuế" có trong NHIỀU
-                # văn bản) -> trả thẳng sẽ SAI vb. Buộc HỎI + cấp menu fallback
-                # (các vb có sẵn, không bịa) để user chọn đúng.
-                if (
-                    not u.anchors.doc_numbers
-                    and (u.anchors.articles or u.anchors.clauses)
-                    and not choices
-                ):
-                    choices = self._fallback_doc_choices(question)
-                    if choices and not follow_up:
-                        arts = u.anchors.articles or []
-                        label = (
-                            " và ".join("Điều " + a for a in arts[:2])
-                            if arts
-                            else "vấn đề"
+                prompt = f"{_CLARIFY_ONLY_PROMPT}{docs_block}\n\n=== CÂU HỎI ===\n{q}\n\n=== JSON ==="
+                data = parse_refiner_json(str(self.llm.complete(prompt) or ""))
+                if isinstance(data, dict):
+                    st = str(data.get("status") or "").strip().upper()
+                    if st == "OUT_OF_DOMAIN":
+                        return RefineResult(
+                            status="OUT_OF_DOMAIN",
+                            refined_query=q,
+                            follow_up=OOD_REPLY,
+                            choices=[],
                         )
-                        follow_up = f"Bạn muốn hỏi {label} của văn bản nào?"
+                    if st == "VAGUE":
+                        asked = str(data.get("question") or "").strip()
+                        raw_opts = data.get("options") if isinstance(data.get("options"), list) else []
+                        filtered_opts = _filter_choices_against_allowed(raw_opts, self.allowed_documents)
+                        if asked:
+                            return RefineResult(
+                                status="VAGUE",
+                                follow_up=asked,
+                                choices=filtered_opts,
+                            )
+            except Exception:
+                pass
 
-        if kind == KIND_VAGUE and not follow_up and choices:
-            follow_up = (
-                "Bạn muốn tra phần nào?\n"
-                + "\n".join(f"{i + 1}) {c}" for i, c in enumerate(choices))
+        if len(q.split()) <= 5:
+            return RefineResult(
+                status="VAGUE",
+                follow_up=(
+                    "Bạn vui lòng nêu rõ hơn tình huống cụ thể, loại hình doanh nghiệp "
+                    "hoặc sắc thuế đang quan tâm để hệ thống tra cứu chính xác?"
+                ),
+                choices=[],
             )
 
         return RefineResult(
-            kind=kind,
-            question=q_new,
-            follow_up=follow_up,
-            choices=choices,
-            missing=missing,
-            legal_group=(
-                str(data["legal_group"]).strip()
-                if data.get("legal_group")
-                else None
-            ),
-            intent=(
-                str(data["intent"]).strip()
-                if data.get("intent")
-                else None
-            ),
-            confidence=float(data.get("confidence") or 0.0),
-            source="llm",
-            raw=data,
+            status="CLEARED",
+            refined_query=q,
         )
 
 
 __all__ = [
+    "GREETING_PATTERNS",
     "GREETING_REPLY",
-    "KIND_CLEARED",
-    "KIND_GREETING",
-    "KIND_VAGUE",
-    "MAX_CLARIFY_ROUNDS",
+    "OOD_PATTERNS",
+    "OOD_REPLY",
     "QueryRefiner",
     "RefineResult",
-    "build_refiner_prompt",
-    "has_sufficient_anchor",
     "is_greeting",
+    "is_out_of_domain",
     "parse_refiner_json",
 ]

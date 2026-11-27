@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -471,7 +472,7 @@ class GraphitiBridge:
         """Search trong graphiti (cần embedder, không cần LLM)."""
         if not self.available():
             return []
-
+        started = time.perf_counter()
         async def _run() -> list[dict[str, Any]]:
             edges = await self.graphiti.search(
                 query,
@@ -490,8 +491,23 @@ class GraphitiBridge:
             ]
 
         try:
-            return self._run(_run())
-        except Exception:
+            result = self._run(_run())
+            try:
+                from .tracing import current_runtime_trace
+                trace = current_runtime_trace()
+                if trace is not None:
+                    trace.event("graphiti_search", status="ok", result_count=len(result), duration_ms=int((time.perf_counter() - started) * 1000))
+            except Exception:
+                pass
+            return result
+        except Exception as exc:
+            try:
+                from .tracing import current_runtime_trace
+                trace = current_runtime_trace()
+                if trace is not None:
+                    trace.event("graphiti_search", status="error", error_type=type(exc).__name__, duration_ms=int((time.perf_counter() - started) * 1000))
+            except Exception:
+                pass
             return []
 
     def search_with_nodes(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,9 @@ ALLOWED_DOMAINS: tuple[str, ...] = (
     "thuvienphapluat.vn",
 )
 
-MAX_RESULTS = 5
+MAX_RESULTS = 3
+# Search results must contain the query's explicit document anchor when one exists.
+_DOC_RE = re.compile(r"\b\d{1,3}/\d{4}/(?:QH\d{1,2}|NĐ-?CP|TT-?BTC)\b", re.I)
 MAX_CONTENT_CHARS = 4000
 MAX_SOURCE_BYTES = 2_000_000
 MAX_SOURCE_TEXT_CHARS = 150_000
@@ -42,6 +45,9 @@ class WebSource:
     full_text_fetched: bool = False
     fetch_status: str = "not_attempted"
     legal_extraction: dict[str, Any] = field(default_factory=dict)
+    relevance_status: str = "unassessed"
+    support_status: str = "unassessed"
+    admissibility_status: str = "unassessed"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +60,9 @@ class WebSource:
             "full_text_fetched": self.full_text_fetched,
             "fetch_status": self.fetch_status,
             "legal_extraction": self.legal_extraction,
+            "relevance_status": self.relevance_status,
+            "support_status": self.support_status,
+            "admissibility_status": self.admissibility_status,
         }
 
     def to_prompt_block(self) -> dict[str, Any]:
@@ -106,6 +115,7 @@ class WebSearchAgent:
         self.source_fetcher = source_fetcher
         self._client: Any = None
         self._client_failed = False
+        self._result_cache: dict[str, WebResult] = {}
 
     # -- Hạ tầng -----------------------------------------------------------
 
@@ -158,14 +168,24 @@ class WebSearchAgent:
             )
 
         sources: list[WebSource] = []
+        query_docs = {x.upper().replace(" ", "") for x in _DOC_RE.findall(question)}
         for item in (raw or {}).get("results", []):
             url = str(item.get("url") or "")
-            # Chốt chặn cuối: chỉ nhận URL thuộc domain được phép.
+            # Chốt chặn cuối: chỉ nhận URL thuộc domain được phép và không phải subdomain/bài rác.
             if not self._domain_allowed(url):
                 continue
+            if "aigiaoduc." in url.lower():
+                continue
             content = str(item.get("content") or "")
+            title = str(item.get("title") or "")
+            if re.search(r"(?i)\b(?:điểm\s+chuẩn|tuyển\s+sinh|đại\s+học|vsat)\b", title):
+                continue
+            if query_docs:
+                haystack = f"{title} {content}".upper().replace(" ", "")
+                if not any(doc in haystack for doc in query_docs):
+                    continue
             sources.append(WebSource(
-                title=str(item.get("title") or ""),
+                title=title,
                 url=url,
                 content=content[:MAX_CONTENT_CHARS],
                 date=str(
@@ -178,6 +198,8 @@ class WebSearchAgent:
                     "official" if self._official_domain(url) else "secondary"
                 ),
             ))
+            if len(sources) >= 3:
+                break
 
         if not sources:
             return WebResult(
@@ -256,8 +278,23 @@ class WebSearchAgent:
 
     def run(self, question: str) -> WebResult:
         """Search, fetch official pages, and extract source-backed fields."""
+        runtime = None
+        started = time.perf_counter()
+        try:
+            from .tracing import current_runtime_trace
+            runtime = current_runtime_trace()
+        except Exception:
+            pass
+        question = (question or "").strip()
+        cache_key = question.casefold()
+        if cache_key:
+            cached = self._result_cache.get(cache_key)
+            if cached is not None:
+                return cached
         result = self.search(question)
         if not result.available:
+            if cache_key:
+                self._result_cache[cache_key] = result
             return result
         from .LegalSourceExtractor import extract_legal_evidence, html_to_text
 
@@ -286,10 +323,30 @@ class WebSearchAgent:
                 official=source.authority_tier == "official",
                 full_text=source.full_text_fetched,
             )
-        if os.getenv("WEB_SUMMARY_ENABLED", "false").strip().lower() in {
-            "1", "true", "yes", "on",
-        }:
-            return self.summarize(question, result)
+        # Web Search đã chạy thì summary/relevance là gate bắt buộc; flag cũ
+        # không được âm thầm đưa evidence chưa đánh giá sang Resolver.
+        result = self.summarize(question, result)
+        for source in result.sources:
+            source.relevance_status = "assessed"
+            source.support_status = (
+                "supported" if source.legal_extraction else "unassessed"
+            )
+            source.admissibility_status = (
+                "admissible"
+                if source.relevance_status == "assessed"
+                and source.support_status == "supported"
+                and source.fetch_status not in {"unavailable", "empty"}
+                else "rejected"
+            )
+        if cache_key:
+            self._result_cache[cache_key] = result
+        return result
+        if cache_key:
+            self._result_cache[cache_key] = result
+        if runtime is not None:
+            runtime.event("web_run", status="ok" if result.available else "empty",
+                          source_count=len(result.sources),
+                          duration_ms=int((time.perf_counter() - started) * 1000))
         return result
 
     def _fetch_source_text(self, url: str) -> str:

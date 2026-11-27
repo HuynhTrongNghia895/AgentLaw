@@ -1,0 +1,10 @@
+[
+  {"id":"exact_lookup","message":"Điều 49 Luật Doanh nghiệp 59/2020/QH14 được sửa đổi bởi văn bản nào?"},
+  {"id":"semantic_retrieval","message":"Điều kiện đăng ký doanh nghiệp hiện nay là gì?"},
+  {"id":"multi_intent","message":"Luật Thuế GTGT 48/2024/QH15 có hiệu lực khi nào và được sửa đổi bởi văn bản nào?"},
+  {"id":"clarification","message":"Quy định về thuế áp dụng thế nào?"},
+  {"id":"clarification_resume","message":"Quy định về thuế áp dụng thế nào?","resumeFrom":"Quy định về thuế áp dụng thế nào?","userAnswer":"1) Thuế GTGT"},
+  {"id":"ood","message":"Thời tiết hôm nay tại Hà Nội thế nào?"},
+  {"id":"web_search","message":"Văn bản mới nhất hướng dẫn đăng ký doanh nghiệp là gì?"},
+  {"id":"conflict_resolution","message":"Tình trạng hiệu lực của Luật Thuế GTGT 48/2024/QH15 hiện nay thế nào?"}
+]

@@ -6,7 +6,7 @@ Luồng:
       -> FAISS hybrid (BGE-M3) + Reranker (BGE-Reranker-M3)
       -> KG duyệt (Neo4j, P5): quan hệ sửa/bãi/hướng dẫn + hiệu lực
       -> materialize() evidence (P2) -> cây Điều/Khoản/Điểm + citation
-      -> LLM sinh câu trả lời kèm căn cứ
+      -> LLM sinh câu trả lời kèm căn cứ & biên tập thống nhất
 
 Nguyên tắc:
   - KHÔNG đưa node "trần" cho LLM — luôn evidence có ranh giới + citation.
@@ -40,7 +40,7 @@ from .KgAccess import KgAccess
 from .llm import BaseLLM, get_llm
 from .tracing import (
     EMPTY, FAILED, INSUFFICIENT, OK, SKIPPED, TracedLLM, TraceRecorder,
-    coverage_state,
+    RuntimeStage, current_runtime_trace, coverage_state,
 )
 from .QueryDecomposer import (
     MAX_EVIDENCE,
@@ -66,6 +66,8 @@ DEFAULT_TOP_K = 5
 DEFAULT_RERANK_TOP_N = 10
 # Trần mềm số câu hỏi ngược (quyết định #7)
 MAX_FOLLOW_UP = 3
+
+
 def _intent_evidence_budget(sub_query: str) -> int:
     """Compute dynamic primary evidence cap based on provision specificity."""
     q = (sub_query or "").strip()
@@ -76,28 +78,25 @@ def _intent_evidence_budget(sub_query: str) -> int:
     if has_article:
         return 12
     return 6
+
+
 # Sentinel: chưa cache rerank_fn (khác với None = đã thử, không có).
 _UNSET = object()
 
 # Ngưỡng OOD (P7 X4). Điểm rerank top-1 (sigmoid 0..1) THẤP hơn ngưỡng
 # này (VÀ câu không có anchor) -> xét là câu hỏi NGOÀI PHẠM VI DB ->
 # chặn, không để LLM bịa.
-#
-# Dùng ngưỡng RERANK (đã chấm câu hỏi so với provision), KHÔNG dùng
-# cosine FAISS top-1: câu QUAN HỆ có cosine ~0.0 nhưng vẫn trả lời
-# được bằng đồ thị -> cosine không phải tín hiệu OOD.
-#
-# CHỐT BẰNG SỐ ĐO (không đoán) — đo trên 10 câu OOD của
-# `evaluation/questions_test.jsonl` + 5 câu in-scope:
-#     max OOD = 0.027   (câu OOD_005 "bị lừa chuyển tiền qua mạng")
-#     min IN  = 0.258   (câu "Hộ kinh doanh nộp thuế GTGT theo kỳ nào?")
-# -> ngưỡng 0.10 nằm GIỮA khoảng cách (không sát biên nào), chặn đúng
-# 10/10 câu OOD mà không chặn nhầm câu in-scope.
 OOD_REJECT_THRESHOLD = 0.10
 
 OOD_NO_ANSWER_MESSAGE = (
     "Chưa tìm thấy quy định phù hợp trong dữ liệu hiện có. "
     "Cụm từ bạn hỏi không khớp với văn bản nào trong cơ sở dữ liệu."
+)
+
+OOD_OUT_OF_SCOPE_MESSAGE = (
+    "Câu hỏi này nằm ngoài phạm vi hỗ trợ tra cứu pháp luật doanh nghiệp và thuế "
+    "của hệ thống hiện tại. Bạn có thể đặt câu hỏi liên quan đến quy định doanh nghiệp, "
+    "thuế GTGT, thuế TNDN, hóa đơn - chứng từ hoặc quản lý thuế để mình hỗ trợ chi tiết."
 )
 
 
@@ -151,11 +150,6 @@ class LegalRetrievalAgent:
         self.kg = kg or KgAccess()
         self.tracer = tracer
         if tracer is not None:
-            # Wrap LLM ĐÚNG LÚC NÀY (trước khi decomposer capture
-            # reference ở bên dưới) để mọi nơi dùng `self.llm` (decomposer,
-            # rewriter, synthesis, graphiti, refiner...) đều được quan sát.
-            # tracer=None -> giữ llm nguyên, KHÔNG tạo wrapper (yêu cầu:
-            # tắt tracing = zero overhead, pipeline y hệt trước).
             self.llm = TracedLLM(llm or get_llm(), tracer)
         else:
             self.llm = llm or get_llm()
@@ -163,43 +157,20 @@ class LegalRetrievalAgent:
             store=self.store,
             graph_lookup=self.kg.lookup,
         )
-        # P6: Graphiti làm lớp đồng bộ tri thức MỚI (quan hệ sửa đổi /
-        # văn bản mới chưa có trong KG). None -> sẽ tạo lazy, degrade
-        # an toàn nếu Neo4j/Graphiti không sẵn sàng.
         self.graphiti = graphiti
         self._graphiti_cache: Any = None
         self.rerank_fn = rerank_fn
         self.top_k = top_k
         self.rerank_top_n = rerank_top_n
-        # X2: cache fn rerank chung (nội bộ + graphiti). _UNSET = chưa đọc.
         self._rerank_fn_cache: Any = _UNSET
-        # P7: gap-filling cho câu nhiều ý (không "cắt N ý" cố định).
-        # None -> tạo mặc định (dùng LLM của agent; no-op nếu LLM lỗi).
-        # "Vẽ lại ý con": rewriter viết lại từng ý con thành câu tra đủ
-        # ngữ cảnh (Qwen, dùng câu cha + evidence đã tìm) -> tìm đúng
-        # điều/khoản. NoLLM (đường test 65 câu) -> rewriter tự trả nguyên
-        # (fallback an toàn, không bịa, không crash) -> đường cũ không đổi.
         self.decomposer = decomposer or QueryDecomposer(
             llm=self.llm,
             sub_query_rewriter=default_sub_query_rewriter(self.llm),
         )
-        # Meta lần gap-fill gần nhất (P7: để eval/đo quan sát).
         self.last_gap_meta: dict[str, Any] = {"filled": 0, "rounds": 0}
-        # P7 fix OOD: keys (so_hieu, dieu) mà đồ thị khẳng định có quan
-        # hệ sửa/bãi/hướng dẫn -> dùng để tránh chặn OOD oan.
-        self._graph_relation_keys: set[tuple[str, str]] = set()
-
-        # B1: cửa sổ "hỏi đồ thị cho MẤY FAISS đầu" (ai sửa provision
-        # này?). Mặc định 5: provision gốc có thể đứng #4/#5 trong FAISS
-        # (S2: 48/2024 D5 ở #5) -> top-3 bỏ sót, vb sửa không bao giờ về.
-        # KHÔNG cap theo target/toàn cục: dedup giữ mỗi provision 1 lần,
-        # trần thật là rerank top-5 (chấm hết pool rồi cắt 5) + MAX_EVIDENCE.
+        self._graph_relation_keys: set[tuple[str, str, str | None]] = set()
+        self._graph_relations_cache: dict[tuple[str, str, str | None], list[dict[str, Any]]] = {}
         self._enrich_window = 5
-        # PC-1: ngân sách LLM call route_classify cho LƯỢT này (§14.1:
-        # "CHỈ khi rule + reuse không phân loại được ... mới gọi 1 call
-        # ngắn" — trần 1 call, không phải mỗi intent 1 call). Reset mỗi
-        # lần answer(). Intent intent-classify sau khi hết ngân sách ->
-        # ANCHOR_SEMANTIC an toàn (0 call).
         self._route_classify_budget = 1
         self._route_budget_used = 0
 
@@ -217,13 +188,7 @@ class LegalRetrievalAgent:
     # -- PC-1: pin verified (chống bịa nút vb chết, degrade an toàn) -----
 
     def _pin_ids(self, u: QueryUnderstanding) -> list[str]:
-        """Node phải PIN (provision được hỏi, không cho rerank/OOD đẩy).
-
-        Ưu tiên pin đã verify-by-level (`self._verified_pins`, bao gồm cả
-        fallback article_body §4.3 đã verify). Rỗng -> degrade về anchor
-        THÔ (đường cũ 0-diff: không LLM / fake KG / registry thiếu /
-        câu chưa phân loại). Không bao giờ trả nút của vb chết (R3/R4/
-        R12: pin_node_ids() chỉ gồm node ok)."""
+        """Node phải PIN (provision được hỏi, không cho rerank/OOD đẩy)."""
         pins = list(getattr(self, "_verified_pins", []) or [])
         if pins:
             return pins
@@ -234,13 +199,7 @@ class LegalRetrievalAgent:
     def _evidence_for_subquestion(
         self, sub_question: str
     ) -> list[Any]:
-        """Chạy pipeline cho 1 sub-question -> evidence.
-
-        Dùng lại ĐÚNG pipeline hiện có (router -> FAISS -> B1 graph ->
-        KG) để ý con có chất lượng ngang ý chính, không phải nhánh rẻ
-        hơn. Bỏ qua fast-track/OOD vì đây là bước "lấp", còn gate
-        chính sẽ chạy lại trên pool gộp.
-        """
+        """Chạy pipeline cho 1 sub-question -> evidence."""
         sub_u = understand(sub_question)
         sub_decision = self.router.route(sub_question)
         five_route, verified_pins = self._five_route_for_intent(sub_question)
@@ -265,17 +224,11 @@ class LegalRetrievalAgent:
                     else str(getattr(self, "_query_time", "") or "")
                 )
                 exact_ids = self._enrich_with_graph_relations(
-                    sub_u, exact_ids, as_of_date=target_date,
+                    sub_u, exact_ids, as_of_date=target_date or None,
                     relation_types={"AMENDS", "REPEALS"},
                 )
-                if not getattr(self, "_last_graph_relations", []):
-                    exact_ids = self._enrich_with_graph_relations(
-                        sub_u, exact_ids, as_of_date=None,
-                        relation_types={"AMENDS", "REPEALS"},
-                    )
             return self.kg.evidence_for_many(exact_ids)
         if five_route == "anchor_unresolved":
-            # Return only verified live anchors (e.g. article-body fallback).
             return self.kg.evidence_for_many(verified_pins)
         sub_hits = self._vector_hits(sub_question, sub_decision)
         sub_node_ids = self._node_ids_from_hits(sub_hits)
@@ -290,11 +243,7 @@ class LegalRetrievalAgent:
         return self.kg.evidence_for_many(sub_node_ids)
 
     def _graphiti_bridge(self) -> Any:
-        """Lazy bridge; trả None nếu không dùng được (offline degrade).
-
-        Cache trong `self._graphiti_cache` (KHÔNG cùng tên method, tránh
-        instance-attribute shadow bound-method -> bug bridge không tạo).
-        """
+        """Lazy bridge; trả None nếu không dùng được (offline degrade)."""
         if self.graphiti is not None:
             return self.graphiti
         cached = self._graphiti_cache
@@ -312,14 +261,7 @@ class LegalRetrievalAgent:
     def graphiti_block(
         self, question: str, top_n: int = 5
     ) -> tuple[str, list[dict[str, Any]]]:
-        """Trả (text_block, facts) từ graphiti.
-
-        Ưu tiên EXACT (P7 #1): nếu câu hỏi có anchor (số hiệu vb + điều)
-        -> tra cạnh graphiti bằng Cypher theo anchor, KHÔNG dùng vector.
-        Không có anchor -> mới dùng vector search, giới hạn `top_n` fact.
-
-        Degrade: bridge unavailable hay search lỗi -> ("", []).
-        """
+        """Trả (text_block, facts) từ graphiti."""
         bridge = self._graphiti_bridge()
         if bridge is None:
             return "", []
@@ -358,11 +300,9 @@ class LegalRetrievalAgent:
     ) -> list[dict[str, Any]]:
         """Chọn chiến lược search graphiti theo anchor của câu hỏi.
 
-        - Có anchor (doc + điều) -> `search_exact` (Cypher, không embedding).
-          Đây là đường chính cho câu hỏi pháp lý có số hiệu rõ.
-        - Có anchor nhưng exact ra rỗng -> thử vector (cap nhỏ) để không bỏ
-          sót thông tin.
-        - Không có anchor -> vector search (cap nhỏ, tránh nhiễu).
+        Nếu câu hỏi đã nêu số hiệu văn bản (`docs`), chỉ tra exact theo
+        anchor; tuyệt đối không fallback sang vector search toàn đồ thị để
+        tránh kéo quan hệ của văn bản không liên quan vào `legal_context`.
         """
         try:
             u = understand(question)
@@ -381,12 +321,65 @@ class LegalRetrievalAgent:
                 exact = []
             if exact:
                 return exact
+            if docs:
+                return []
 
-        # Fallback: vector (giới hạn nhỏ để không nhiễu prompt).
         try:
             return bridge.search_with_nodes(question, num_results=top_n)
         except Exception:
             return []
+
+    @staticmethod
+    def _filter_relevant_graphiti_facts(
+        graphiti_facts: list[dict[str, Any]],
+        primary_evidence: list[dict[str, Any]],
+        u: QueryUnderstanding | None = None,
+    ) -> list[dict[str, Any]]:
+        """Chỉ giữ quan hệ Graphiti liên quan trực tiếp tới văn bản trong primary_evidence hoặc anchor."""
+        if not graphiti_facts:
+            return []
+        doc_re = re.compile(r"\b\d{1,4}\s*/\s*\d{4}\s*/\s*[A-ZĐ0-9-]+\b", re.I)
+
+        def canon(val: str) -> str:
+            return re.sub(r"\s+", "", str(val or "")).upper()
+
+        allowed_docs: set[str] = set()
+        for item in primary_evidence or []:
+            meta = item.get("metadata") or {}
+            so = canon(meta.get("so_hieu") or "")
+            if so:
+                allowed_docs.add(so)
+            cit = str(item.get("citation") or "")
+            for m in doc_re.finditer(cit):
+                allowed_docs.add(canon(m.group(0)))
+
+        if u is not None and getattr(u, "anchors", None) is not None:
+            for d in u.anchors.doc_numbers or []:
+                cd = canon(d)
+                if cd:
+                    allowed_docs.add(cd)
+
+        if not allowed_docs:
+            return list(graphiti_facts)
+
+        filtered: list[dict[str, Any]] = []
+        for gf in graphiti_facts:
+            meta = gf.get("metadata") or {}
+            haystack = " ".join([
+                str(gf.get("citation") or ""),
+                str(gf.get("fact") or ""),
+                str(gf.get("text") or ""),
+                str(meta.get("source_node") or ""),
+                str(meta.get("target_node") or ""),
+            ])
+            found_docs = {canon(m.group(0)) for m in doc_re.finditer(haystack)}
+            if found_docs & allowed_docs:
+                filtered.append(gf)
+                continue
+            norm_haystack = re.sub(r"[^A-Z0-9]", "", haystack.upper())
+            if any(re.sub(r"[^A-Z0-9]", "", d) in norm_haystack for d in allowed_docs):
+                filtered.append(gf)
+        return filtered
 
     @staticmethod
     def _default_store() -> VectorStore:
@@ -400,11 +393,7 @@ class LegalRetrievalAgent:
 
     @staticmethod
     def _follow_up_question(u: QueryUnderstanding) -> str:
-        """Câu hỏi làm rõ, hỏi đúng thông tin đang thiếu.
-
-        Không cố định số câu (quyết định #7) — hỏi đúng phần thiếu:
-        nhóm pháp lý (dataset) chưa rõ, hay chưa rõ văn bản/điều.
-        """
+        """Câu hỏi làm rõ, hỏi đúng thông tin đang thiếu."""
         if not u.legal_group:
             return (
                 "Câu hỏi chưa rõ thuộc lĩnh vực nào (doanh nghiệp, thuế GTGT, "
@@ -424,11 +413,7 @@ class LegalRetrievalAgent:
     # -- PC-1: 5-route (verify-by-level) + per-intent routing --------------
 
     def anchor_verify_source(self) -> Any | None:
-        """Nguồn verify-by-level (PC-1): KgAccess thật (registry + cây
-        node trong bộ nhớ — T1 cấu trúc, không chạm Neo4j).
-
-        Fake/None (test) trả về nếu không đủ interface -> classify degrade
-        an toàn (registry trống -> SEMANTIC, không bịa, không chặn oan)."""
+        """Nguồn verify-by-level (PC-1): KgAccess thật."""
         kg = self.kg
         reg_fn = getattr(kg, "registry", None)
         if reg_fn is None or not callable(reg_fn):
@@ -436,11 +421,7 @@ class LegalRetrievalAgent:
         return kg
 
     def _route_classify_llm(self) -> Any:
-        """LLM dùng cho route_classify, GIỚI HẠN ngân sách §14.1: toàn
-        lượt tối đa 1 call route_classify (chia sẻ giữa classify câu +
-        per-intent, đếm qua `self._route_budget_used`). Hết ngân sách ->
-        trả JSON an toàn (anchor_semantic), KHÔNG gọi LLM thật. Purpose
-        khác (coverage/synthesis/rewriter) gọi LLM thật bình thường."""
+        """LLM dùng cho route_classify, giới hạn ngân sách toàn lượt tối đa 1 call."""
         agent = self
 
         class _RouteBudgetLLM:
@@ -469,8 +450,6 @@ class LegalRetrievalAgent:
                     return self._inner.complete(prompt)
                 used = getattr(agent, "_route_budget_used", 0)
                 if used >= agent._route_classify_budget:
-                    # Hết ngân sách -> safe default (không gọi LLM thật,
-                    # không bịa EXACT; giữ anchor pin + semantic bổ sung).
                     return '{"route": "anchor_semantic"}'
                 agent._route_budget_used = used + 1
                 return self._inner.complete(prompt)
@@ -480,13 +459,11 @@ class LegalRetrievalAgent:
     def _five_route_for_intent(
         self, sub_query: str
     ) -> tuple[str, list[str]]:
-        """PC-1 (R11/R12): phân loại 1 intent con (text sub_query đã
-        rewriter) -> (five_route, pin_node_ids).
-
-        Mỗi intent tự verify-by-level trên ĐÚNG anchor của nó — intent
-        UNRESOLVED không kéo thụt intent khác (anti pull-down, F5b).
-        Route-classify chia sẻ ngân sách toàn lượt (trần 1 call, §14.1).
-        Lỗi bất kỳ -> ("", []) (degrade: không đổi behavior)."""
+        """PC-1 (R11/R12): phân loại 1 intent con -> (five_route, pin_node_ids)."""
+        cache = getattr(self, "_intent_route_cache", None)
+        key = (sub_query or "").strip()
+        if isinstance(cache, dict) and key in cache:
+            return cache[key]
         try:
             from retrieval.AnchorVerifier import classify_query
 
@@ -495,7 +472,10 @@ class LegalRetrievalAgent:
                 llm=self._route_classify_llm(),
                 source=self.anchor_verify_source(),
             )
-            return res.route, res.pin_node_ids()
+            out = (res.route, res.pin_node_ids())
+            if isinstance(cache, dict):
+                cache[key] = out
+            return out
         except Exception:
             return "", []
 
@@ -509,10 +489,11 @@ class LegalRetrievalAgent:
         if self.store is None:
             return []
         dataset = decision.datasets[0] if decision.datasets else None
+        pool_k = (self.top_k + self.rerank_top_n) if self.rerank_fn is None else self.top_k
         hits = self.store.search(
             question,
             dataset=dataset,
-            top_k=self.top_k,
+            top_k=pool_k,
             rerank_top_n=self.rerank_top_n,
             rerank_fn=self.rerank_fn,
         )
@@ -530,11 +511,7 @@ class LegalRetrievalAgent:
     def _node_ids_from_hits(
         self, hits: list[dict[str, Any]]
     ) -> list[str]:
-        """Suy ra node_id KG từ metadata của hit vector.
-
-        Metadata có document_number + article_number (+ clause_number) ->
-        dựng node id theo đúng convention của loader (`_vb_key`).
-        """
+        """Suy ra node_id KG từ metadata của hit vector."""
         from graph.kg.loader import _vb_key
 
         out: list[str] = []
@@ -564,27 +541,7 @@ class LegalRetrievalAgent:
         as_of_date: str | None = None,
         relation_types: set[str] | None = None,
     ) -> list[str]:
-        """B1: kéo thêm provision của "văn bản sửa" vào pool.
-
-        Với MẤY node FAISS tốt nhất (cửa sổ `self._enrich_window`,
-        mặc định 5), hỏi đồ thị: "điều này bị AMENDS/REPEALS/GUIDES
-        bởi đâu?" rồi thêm provision phía "văn bản sửa"
-        (by_document/by_article) vào list node_id. Nhờ đó câu hỏi
-        "quy định MỚI / hiện hành" được trả bằng đúng văn bản sửa,
-        không phải văn bản gốc (vector không phân biệt thời gian).
-
-        Vì sao top-5 chứ không top-3 (S2): provision gốc có thể đứng
-        #4/#5 trong FAISS (S2: 48/2024 D5 ở #5) -> cửa sổ top-3 bỏ
-        sót, vb sửa (149/2025) không bao giờ về. Mở rộng cửa sổ phủ
-        được cả hit sâu.
-
-        An toàn / rẻ:
-          - Neo4j tắt / lỗi -> trả nguyên list (không enrich).
-          - Mỗi provision (so_hieu+dieu) chỉ query 1 lần (dedup).
-          - Mỗi provision "văn bản sửa" chỉ thêm 1 lần (dedup seen).
-          - KHÔNG cap theo target/toàn cục: trần thật là rerank
-            top-5 (chấm hết pool rồi cắt 5) + MAX_EVIDENCE.
-        """
+        """B1: kéo thêm provision của "văn bản sửa" vào pool."""
         if not node_ids:
             return node_ids
 
@@ -592,14 +549,8 @@ class LegalRetrievalAgent:
 
         seen = set(node_ids)
         targets: set[tuple[str, str]] = set()
-        # Ghi nhớ node NÀO có quan hệ sửa/bãi/hướng dẫn trong đồ thị ->
-        # OOD gate (X4) tin bằng chứng đồ thị này (câu chắc chắn có
-        # trong DB) thay vì chỉ tin điểm rerank.
-        # (reset tại đây: mỗi lần enrich làm sạch lại bộ keys này.)
-        self._graph_relation_keys = set()
         self._last_graph_relations = []
         self._last_graph_relation_node_ids: list[str] = []
-        # Chỉ cân nhắc top-<window> FAISS hit (những node đầu của pool).
         for nid in node_ids[: self._enrich_window]:
             node = self.kg.node(nid)
             if node is None or not node.so_hieu or not node.dieu:
@@ -609,15 +560,27 @@ class LegalRetrievalAgent:
                 continue
             targets.add(key)
 
+        normalized_date = str(as_of_date).strip() if as_of_date else None
         for so_hieu, dieu in targets:
-            for rel in self.kg.relations_of(
-                so_hieu, article=dieu, as_of_date=as_of_date
-            ):
+            lookup_key = (so_hieu, dieu, normalized_date)
+            if lookup_key in self._graph_relations_cache:
+                rels = self._graph_relations_cache[lookup_key]
+            else:
+                try:
+                    rels = (
+                        self.kg.relations_of(so_hieu, article=dieu)
+                        if normalized_date is None
+                        else self.kg.relations_of(
+                            so_hieu, article=dieu, as_of_date=normalized_date
+                        )
+                    )
+                except TypeError:
+                    rels = self.kg.relations_of(so_hieu, article=dieu)
+                self._graph_relations_cache[lookup_key] = list(rels)
+            for rel in rels:
                 if relation_types and str(rel.get("relation_type") or "").upper() not in relation_types:
                     continue
-                # Có quan hệ thật trong đồ thị -> câu hỏi chắc chắn có
-                # trong DB (dù reranker chấm thấp). Ghi nhớ cho OOD gate.
-                self._graph_relation_keys.add((so_hieu, dieu))
+                self._graph_relation_keys.add(lookup_key)
                 by_doc = str(rel.get("by_document") or "").strip()
                 by_art = str(rel.get("by_article") or "").strip()
                 by_khoan = str(rel.get("by_clause") or "").strip()
@@ -628,10 +591,6 @@ class LegalRetrievalAgent:
                     "from_article": by_art,
                     "from_clause": by_khoan,
                     "to_article": dieu,
-                    # Preserve the target provision granularity from the KG
-                    # relation property (for example, "khoản 2"). Without
-                    # this field the acceptance grader can only see document
-                    # and article level and would miss clause-level errors.
                     "to_clauses": str(rel.get("clauses") or ""),
                     "relation_id": rel.get("relation_id"),
                     "effective_date": rel.get("effective_date"),
@@ -740,18 +699,13 @@ class LegalRetrievalAgent:
         as_of_date: str | None = None,
         temporal_constraint: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Consult Neo4j's provision resolver; never treat graph absence as proof.
-
-        The result is explicitly marked unverified until its relation/effective
-        date has been checked against an official primary source by a caller.
-        """
+        """Consult Neo4j's provision resolver; never treat graph absence as proof."""
         dates = list(getattr(u.anchors, "dates", []) or [])
         temporal_value = temporal_constraint or parse_temporal_constraint(
             str(getattr(u, "query", "") or "")
         )
         temporal = dict(temporal_value) if temporal_value else None
         as_of = None
-        query_text = str(getattr(u, "query", "") or "")
         if temporal:
             if temporal.get("operator") == "CURRENT":
                 as_of = str(as_of_date or "").strip()
@@ -776,15 +730,11 @@ class LegalRetrievalAgent:
                 return "", {"verified": False, "status": "invalid_query_time",
                              "as_of_date": None, "items": [], "temporal_constraint": temporal}
         elif u.intent == "time_travel":
-            # Time-travel bắt buộc cần mốc pháp lý trong câu hỏi.
             return "", {
                 "verified": False, "status": "missing_query_time",
                 "as_of_date": None, "items": [], "temporal_constraint": temporal,
             }
 
-        # Không có mốc trong câu hỏi -> chỉ dùng ngày tiếp nhận được caller
-        # truyền tường minh. Resolver không tự lấy ngày hiện tại vì sẽ làm
-        # mất tính tái lập và có thể che query_time sai định dạng.
         if not as_of:
             qt = str(as_of_date or "").strip()
             if not qt:
@@ -859,6 +809,97 @@ class LegalRetrievalAgent:
             "reason": "KG status is structural evidence, not T2 legal verification.",
         }
 
+    # -- Helpers bảo vệ domain, fallback rewrite & gợi ý văn bản ----------
+
+    _IN_DOMAIN_PATTERN = re.compile(
+        r"(?i)\b(?:thuế|gtgt|tndn|tncn|môn\s*bài|hộ\s*kinh\s*doanh|cá\s*nhân\s*kinh\s*doanh|"
+        r"doanh\s*nghiệp|công\s*ty|hóa\s*đơn|chứng\s*từ|kê\s*khai|nộp\s*thuế|hoàn\s*thuế|"
+        r"khấu\s*trừ|vốn\s*điều\s*lệ|cổ\s*phần|thành\s*viên|mã\s*số\s*thuế|"
+        r"đăng\s*ký\s*kinh\s*doanh|quản\s*lý\s*thuế|59/2020|108/2025|67/2025|116/2025|"
+        r"168/2025|296/2026)\b"
+    )
+
+    @classmethod
+    def _is_clearly_in_domain(cls, text: str) -> bool:
+        return bool(cls._IN_DOMAIN_PATTERN.search(text or ""))
+
+    @staticmethod
+    def _fallback_merge_clarification(
+        original_sub_query: str, user_answer: str
+    ) -> str:
+        base = (original_sub_query or "").strip().rstrip("?.! ")
+        ans = (user_answer or "").strip()
+        if not base:
+            return ans
+        if not ans:
+            return base
+        return f"{base} ({ans})"
+
+    def _enrich_clarification_options(self, intent: dict[str, Any]) -> None:
+        """Tự bổ sung options từ KG registry khi intent thiếu số hiệu văn bản."""
+        if not intent.get("needs_clarification"):
+            return
+        existing = [str(x).strip() for x in (intent.get("options") or []) if str(x).strip()]
+        if existing:
+            return
+        kg = getattr(self, "kg", None)
+        reg_fn = getattr(kg, "registry", None) if kg is not None else None
+        if not callable(reg_fn):
+            return
+        try:
+            reg = reg_fn()
+        except Exception:
+            return
+
+        doc_ids: list[str] = []
+        if isinstance(reg, dict):
+            for k, v in reg.items():
+                val = (
+                    v.get("so_hieu") or v.get("document_number") or k
+                    if isinstance(v, dict)
+                    else k
+                )
+                s_val = str(val or "").strip()
+                if s_val and s_val not in doc_ids:
+                    doc_ids.append(s_val)
+        elif isinstance(reg, (list, tuple, set)):
+            for entry in reg:
+                if isinstance(entry, dict):
+                    val = entry.get("so_hieu") or entry.get("document_number") or entry.get("id")
+                    if val and str(val).strip() not in doc_ids:
+                        doc_ids.append(str(val).strip())
+                elif entry and str(entry).strip() not in doc_ids:
+                    doc_ids.append(str(entry).strip())
+        if not doc_ids:
+            return
+
+        sub_q = str(intent.get("sub_query") or "")
+        num_matches = re.findall(
+            r"(?:nghị\s*định|luật|thông\s*tư|quyết\s*định)\s*(\d{1,4})\b",
+            sub_q,
+            re.I,
+        )
+        matched_docs: list[str] = []
+        for num in num_matches:
+            for d in doc_ids:
+                if re.match(rf"^{re.escape(num)}\s*/", d) and d not in matched_docs:
+                    matched_docs.append(d)
+
+        if not matched_docs:
+            art_match = re.search(r"(?i)\bđiều\s*(\d+[a-z]?)\b", sub_q)
+            if art_match:
+                try:
+                    from graph.kg.loader import _vb_key
+                    art = art_match.group(1)
+                    for d in doc_ids:
+                        if self.kg.node(f"{_vb_key(d)}_D{art}") is not None and d not in matched_docs:
+                            matched_docs.append(d)
+                except Exception:
+                    pass
+
+        if matched_docs:
+            intent["options"] = matched_docs[:5]
+
     # -- Trả lời -----------------------------------------------------------
 
     def answer(
@@ -870,12 +911,7 @@ class LegalRetrievalAgent:
         planner_plan: dict[str, Any] | None = None,
         query_time: str = "",
     ) -> LegalAnswer:
-        """Trả lời 1 câu hỏi pháp luật.
-
-        `query_time` (ISO yyyy-mm-dd): mốc hệ thống tiếp nhận câu hỏi,
-        dùng làm `as_of_date` khi câu hỏi KHÔNG nêu mốc thời gian pháp
-        lý của riêng mình. Ngày người dùng nêu trong câu hỏi vẫn ưu tiên.
-        """
+        """Trả lời 1 câu hỏi pháp luật."""
         question = (question or "").strip()
         if not question:
             return LegalAnswer(
@@ -883,26 +919,17 @@ class LegalRetrievalAgent:
                 follow_up="Bạn muốn tra cứu vấn đề pháp lý nào?",
             )
 
-        u = understanding or understand(question)
-        # Reset bằng chứng đồ thị của câu này (B1 sẽ ghi vào).
+        with RuntimeStage("legal_query_understanding", input_count=1) as _query_stage:
+            u = understanding or understand(question)
         self._graph_relation_keys = set()
-        # PC-1: reset ngân sách route_classify (toàn lượt = 1 call) +
-        # pin verified (rỗng tới khi classify chạy).
+        self._graph_relations_cache = {}
         self._route_budget_used = 0
+        self._intent_route_cache = {}
         self._verified_pins: list[str] = []
-        # Mốc thời gian hệ thống tiếp nhận câu hỏi (fallback as_of khi câu
-        # hỏi không nêu mốc pháp lý riêng; ngày trong câu luôn ưu tiên).
-        # Capture the request date at the entry point. A supplied harness date
-        # stays authoritative; real calls without one use receipt date here,
-        # rather than letting the resolver silently choose a date downstream.
         self._query_time = str(query_time or date.today().isoformat()).strip()
 
-        # Tracing (chỉ khi bật; tắt = không phát span, pipeline không đổi).
         tracer = getattr(self, "tracer", None)
 
-        # Multi-intent planner runs before any whole-question/vector retrieval.
-        # Each resolved intent owns only its own retrieved node IDs; a missing
-        # or ambiguous intent is clarified independently and is not searched.
         planner = getattr(getattr(self, "decomposer", None), "plan", None)
         planner_rewrites: list[dict[str, Any]] = []
         if planner_state:
@@ -939,7 +966,8 @@ class LegalRetrievalAgent:
                     metadata={"planner_state": planner_state,
                               "planner_state_error": "clarification_answer_unmapped"},
                 )
-            for intent_id, response in answers.items():
+            def _rewrite_one(pair: tuple[str, str]) -> tuple[str, str, str, str, dict[str, Any]]:
+                intent_id, response = pair
                 item = pending_by_id[intent_id]
                 original_sub_query = str(
                     item.get("original_sub_query") or item.get("sub_query") or ""
@@ -958,6 +986,18 @@ class LegalRetrievalAgent:
                         user_answer=response,
                     )
                     audit["intent_id"] = intent_id
+                return intent_id, response, original_sub_query, rewritten, audit
+
+            answer_pairs = list(answers.items())
+            if len(answer_pairs) >= 2:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=min(4, len(answer_pairs))) as pool:
+                    rewritten_items = list(pool.map(_rewrite_one, answer_pairs))
+            else:
+                rewritten_items = [_rewrite_one(pair) for pair in answer_pairs]
+
+            for intent_id, response, original_sub_query, rewritten, audit in rewritten_items:
+                item = pending_by_id[intent_id]
                 planner_rewrites.append(audit)
                 if tracer is not None:
                     tracer.set_intent(intent_id)
@@ -968,21 +1008,11 @@ class LegalRetrievalAgent:
                         data=audit,
                     )
                     tracer.set_intent(None)
-                if audit.get("status") == "ERROR":
-                    return LegalAnswer(
-                        answer="Chưa thể xử lý ý đã làm rõ do lỗi khi chuẩn hóa câu truy vấn.",
-                        route="error",
-                        metadata={"execution": "ERROR", "planner_rewrites": planner_rewrites,
-                                  "planner_state": planner_state},
+                if audit.get("status") in {"ERROR", "REJECTED"} or not str(rewritten or "").strip():
+                    rewritten = self._fallback_merge_clarification(
+                        original_sub_query, response
                     )
-                if audit.get("status") == "REJECTED":
-                    item["clarification"] = (
-                        "Câu truy vấn sau chuẩn hóa không giữ đúng anchor đã nêu. "
-                        "Vui lòng xác nhận lại số hiệu văn bản/điều khoản cho ý này."
-                    )
-                    item["needs_clarification"] = True
-                    item["rewrite_audit"] = audit
-                    continue
+                    audit["fallback_used"] = True
                 item["original_sub_query"] = original_sub_query
                 item["clarification_answer"] = response
                 item["rewritten_sub_query"] = rewritten
@@ -1004,6 +1034,10 @@ class LegalRetrievalAgent:
                 intent_id = f"intent-{index}"
             intent["intent_id"] = intent_id
             seen_intent_ids.add(intent_id)
+            sub_text = f"{intent.get('sub_query') or ''} {intent.get('source_clause') or ''}"
+            if intent.get("is_out_of_domain") is True and self._is_clearly_in_domain(sub_text):
+                intent["is_out_of_domain"] = False
+            self._enrich_clarification_options(intent)
         if tracer is not None:
             tracer.set_intent(None)
             planner_status = (plan or {}).get("status", "unavailable") if isinstance(plan, dict) else "unavailable"
@@ -1027,9 +1061,28 @@ class LegalRetrievalAgent:
                         "is_out_of_domain": bool(item.get("is_out_of_domain")),
                         "needs_clarification": bool(item.get("needs_clarification")),
                         "clarification": str(item.get("clarification") or ""),
+                        "options": list(item.get("options") or []),
                     } for item in planned_intents],
                 },
             )
+
+        if (
+            not planner_state
+            and len(planned_intents) == 1
+            and planned_intents[0].get("is_out_of_domain") is True
+        ):
+            return self._ood_answer(
+                u,
+                RouteDecision(
+                    route=ROUTE_VECTOR,
+                    understanding=u,
+                    reason="planner marked single intent out of domain",
+                    five_route="semantic",
+                ),
+                0.0,
+                original_question=question,
+            )
+
         def current_planner_state() -> dict[str, Any]:
             pending = [
                 item for item in planned_intents
@@ -1059,7 +1112,9 @@ class LegalRetrievalAgent:
                     "original_sub_query": str(
                         item.get("original_sub_query") or item.get("sub_query") or ""
                     ),
+                    "is_out_of_domain": bool(item.get("is_out_of_domain")),
                     "clarification": str(item.get("clarification") or ""),
+                    "options": list(item.get("options") or []),
                     "clarification_answer": str(item.get("clarification_answer") or ""),
                     "rewritten_sub_query": str(item.get("rewritten_sub_query") or ""),
                     "needs_clarification": bool(item.get("needs_clarification")),
@@ -1071,8 +1126,6 @@ class LegalRetrievalAgent:
             and len(planned_intents) >= 2
         )
         if multi_planned:
-            # Do not route or search the whole multi-intent question. Each
-            # sub-question is routed independently inside retrieval below.
             decision = RouteDecision(
                 route=ROUTE_VECTOR, understanding=u,
                 reason="multi-intent plan; route each sub-question",
@@ -1094,7 +1147,6 @@ class LegalRetrievalAgent:
                           "execution": "ERROR"},
             )
         if not multi_planned:
-            # Planner/fail-closed check precedes any Router confidence lookup.
             question_temporal = parse_temporal_constraint(question)
             if (u.intent == "time_travel" and not u.anchors.dates
                     and (question_temporal or {}).get("operator") != "CURRENT"):
@@ -1116,7 +1168,8 @@ class LegalRetrievalAgent:
                         "verified": False, "status": "missing_query_time",
                     }},
                 )
-            decision = self.router.route(question)
+            with RuntimeStage("legal_query_routing", input_count=1) as _route_stage:
+                decision = self.router.route(question)
         if (
             isinstance(plan, dict) and plan.get("planned")
             and plan.get("status") == "planned"
@@ -1273,6 +1326,7 @@ class LegalRetrievalAgent:
                     "execution": "CLARIFY", "evidence_status": "clarification",
                     "pending": "clarification",
                     "clarification": str(item.get("clarification") or ""),
+                    "options": list(item.get("options") or []),
                 } for index, item in enumerate(planned_intents)
                     if item.get("needs_clarification")]
                 metadata = {"five_route": "full", "planner": plan,
@@ -1291,25 +1345,58 @@ class LegalRetrievalAgent:
                     metadata=metadata,
                 )
             if not all_evidence:
-                metadata = {"five_route": "full", "planner": plan,
-                            "planner_audit": current_planner_audit(),
-                             "per_intent": active + [{
-                                "intent_id": str(item.get("intent_id") or ""),
-                                 "intent_index": index,
-                                "sub_query": str(item.get("sub_query") or ""),
-                                "node_ids": [], "status": "clarification",
-                                "execution": "CLARIFY", "evidence_status": "clarification",
-                                "pending": "clarification",
-                                "clarification": str(item.get("clarification") or ""),
-                             } for index, item in enumerate(planned_intents)
-                                if item.get("needs_clarification")]}
+                clarification_records = [{
+                    "intent_id": str(item.get("intent_id") or ""),
+                    "intent_index": index,
+                    "sub_query": str(item.get("sub_query") or ""),
+                    "node_ids": [], "status": "clarification",
+                    "execution": "CLARIFY", "evidence_status": "clarification",
+                    "pending": "clarification",
+                    "clarification": str(item.get("clarification") or ""),
+                    "options": list(item.get("options") or []),
+                } for index, item in enumerate(planned_intents)
+                    if item.get("needs_clarification")]
+                all_ood = (
+                    bool(active)
+                    and not clarifications
+                    and all(item.get("is_out_of_domain") is True for item in active)
+                )
+                if all_ood:
+                    ood_ans = self._ood_answer(
+                        u, decision, 0.0, original_question=question
+                    )
+                    ood_ans.metadata.update({
+                        "five_route": "full",
+                        "planner": plan,
+                        "planner_audit": current_planner_audit(),
+                        "per_intent": active,
+                    })
+                    return ood_ans
+                metadata = {
+                    "five_route": "full", "planner": plan,
+                    "planner_audit": current_planner_audit(),
+                    "per_intent": active + clarification_records,
+                }
                 if clarifications:
                     metadata["planner_state"] = current_planner_state()
                 if planner_rewrites:
                     metadata["planner_rewrites"] = planner_rewrites
+                ood_queries = [
+                    str(item.get("sub_query") or "").strip()
+                    for item in active
+                    if item.get("is_out_of_domain") is True and str(item.get("sub_query") or "").strip()
+                ]
+                reply_text = NO_EVIDENCE_MESSAGE
+                if clarifications and ood_queries:
+                    reply_text = (
+                        f"Nội dung ({'; '.join(ood_queries)}) nằm ngoài phạm vi hỗ trợ tra cứu "
+                        "pháp luật doanh nghiệp và thuế. Với phần còn lại, vui lòng làm rõ thông tin bên dưới:"
+                    )
+                elif clarifications:
+                    reply_text = "Cần làm rõ một hoặc nhiều ý trước khi tra cứu."
                 return LegalAnswer(
-                    answer=NO_EVIDENCE_MESSAGE,
-                    route=decision.route,
+                    answer=reply_text,
+                    route="ask" if clarifications else decision.route,
                     follow_up=(pending_follow_up() if clarifications else "") or
                         "Chưa tìm thấy đủ căn cứ cho các ý đã nêu; vui lòng bổ sung văn bản hoặc điều khoản.",
                     metadata=metadata,
@@ -1360,8 +1447,6 @@ class LegalRetrievalAgent:
                 elif verdict == "OOD":
                     record["evidence_status"] = "ood"
                     record["pending"] = "ood_gate"
-            # Preserve the retrieval outcome contract after synthesis, including
-            # successful and mixed (answered + clarification) multi-intent turns.
             planned_answer.metadata["per_intent"] = active + [{
                 "intent_id": str(item.get("intent_id") or ""),
                 "intent_index": index,
@@ -1370,15 +1455,10 @@ class LegalRetrievalAgent:
                 "execution": "CLARIFY", "evidence_status": "clarification",
                 "pending": "clarification",
                 "clarification": str(item.get("clarification") or ""),
+                "options": list(item.get("options") or []),
             } for index, item in enumerate(planned_intents) if item.get("needs_clarification")]
             return planned_answer
 
-        # PC-1 (§14.1): phân loại 5-route + verify-by-level (rule-first).
-        # Chạy TRƯỚC fast-track/vector để (a) ghi span route_decision,
-        # (b) chặn ANCHOR_UNRESOLVED (anchor chết đã verify) -> follow-up,
-        # KHÔNG semantic-search thay bằng node gần nghĩa. Lỗi -> None (degrade:
-        # đường cũ không đổi). Câu nhiều ý (FULL) chỉ ghi nhãn, per-intent
-        # verify qua `_five_route_for_intent` (R11/R12), không early-return.
         from retrieval.AnchorVerifier import (
             ROUTE_ANCHOR_UNRESOLVED,
             classify_query,
@@ -1397,9 +1477,6 @@ class LegalRetrievalAgent:
             "full" if is_multi_intent(question) else
             (five_route_res.route if five_route_res else "")
         )
-        # PC-1: pin verified (nút đã verify hợp lệ — có thể rỗng; không
-        # bao giờ chứa nút của vb đã chết). Rỗng = degrade về anchor thô
-        # (đường cũ), giữ behavior không LLM/fake-KG.
         self._verified_pins = (
             five_route_res.pin_node_ids() if five_route_res else []
         )
@@ -1428,11 +1505,6 @@ class LegalRetrievalAgent:
                 },
             )
 
-        # PC-1: ANCHOR_UNRESOLVED (câu ĐƠN, anchor đã verify là CHẾT:
-        # vb không trong registry / điều-khoản-điểm không có trong KG /
-        # thiếu vb) -> trả follow-up, KHÔNG semantic-search thay.
-        # Câu NHIỀU Ý (FULL) không early-return: mỗi intent tự verify
-        # (_five_route_for_intent), intent chết KHÔNG kéo thụt intent lành.
         if (
             five_route_res is not None
             and five_route_res.route == ROUTE_ANCHOR_UNRESOLVED
@@ -1454,9 +1526,6 @@ class LegalRetrievalAgent:
                     },
                 )
             if evidences:
-                # Fallback article_body §4.3 đã verify (node cha, vb hợp
-                # lệ trong câu đa-vb) -> trả node cha + follow-up phần
-                # chết (không bịa điều/khoản con của vb chết).
                 ans = self._synthesize(question, u, decision, evidences)
                 ans.follow_up = five_route_res.follow_up or ans.follow_up
                 return ans
@@ -1478,16 +1547,15 @@ class LegalRetrievalAgent:
                 metadata={"anchor_unresolved": True, "five_route": "anchor_unresolved"},
             )
 
-        # A verified EXACT route fetches the anchored provision directly.
-        # The legacy two-way router can still label it vector; broad recall
-        # would dilute an exact provision query.
         from retrieval.AnchorVerifier import ROUTE_EXACT
         if (
             five_route_res is not None
             and five_route_res.route == ROUTE_EXACT
             and self._verified_pins
         ):
-            exact_evidences = self.kg.evidence_for_many(self._verified_pins)
+            with RuntimeStage("legal_exact_retrieval", input_count=len(self._verified_pins)) as _exact_stage:
+                exact_evidences = self.kg.evidence_for_many(self._verified_pins)
+                _exact_stage.data["output_count"] = len(exact_evidences)
             if tracer is not None:
                 tracer.emit(
                     "kg_lookup", OK if exact_evidences else EMPTY,
@@ -1500,7 +1568,6 @@ class LegalRetrievalAgent:
                     question, u, decision, exact_evidences
                 )
 
-        # 1) Fast-track: tra KG tất định, không search vector.
         if decision.route == ROUTE_FAST_TRACK:
             node_ids = decision.target_node_ids
             evidences = self.kg.evidence_for_many(node_ids)
@@ -1516,16 +1583,10 @@ class LegalRetrievalAgent:
                     question, u, decision, evidences
                 )
 
-        # 2) Nhánh đầy đủ: vector -> rerank -> KG -> evidence.
-        #    NOTE (P7 X5): KHÔNG early-return khi legal_group=None.
-        #    Thiết kế gốc (docstring detect_legal_group): "None = search
-        #    tất cả". Dò group từ text keyword rất kém: ~20/65 câu
-        #    in-scope (VD "Cơ sở dữ liệu thương mại là gì?") không
-        #    trúng keyword -> bị chặn sớm, 0 evidence -> trượt hit.
-        #    Câu ngoài phạm vi được chặn bởi OOD gate (X4) + follow-up
-        #    khi evidence rỗng, nên không cần chặn ở đây.
-        hits = self._vector_hits(question, decision)
-        node_ids = self._node_ids_from_hits(hits)
+        with RuntimeStage("legal_vector_retrieval", input_count=1) as _vector_stage:
+            hits = self._vector_hits(question, decision)
+            node_ids = self._node_ids_from_hits(hits)
+            _vector_stage.data["output_count"] = len(hits)
         if tracer is not None:
             tracer.emit(
                 "faiss", OK if hits else EMPTY,
@@ -1533,25 +1594,16 @@ class LegalRetrievalAgent:
                 data={"n_hits": len(hits)},
             )
 
-        # PC-1: pin verified (anchor đã verify-by-level hợp lệ) vào pool.
-        # Rỗng -> degrade về anchor thô (đường cũ 0-diff khi không LLM/
-        # fake KG / registry thiếu). Nút của vb chết KHÔNG bao giờ ở đây
-        # (pin_node_ids() chỉ trả node ok) -> chống bịa (R3/R4/R12).
         pins = self._verified_pins or list(anchor_node_ids(u))
         for nid in pins:
             if nid not in node_ids:
                 node_ids.append(nid)
 
-        # B1 (P7): graph-enrichment — đối với hit vector tốt nhất, quét
-        # các quan hệ sửa/bãi/hướng dẫn (AMENDS/REPEALS/GUIDES) có hướng
-        # TỪ văn bản mới VỀ điều đang hiệu lực, rồi kéo provision của
-        # "văn bản sửa" vào pool. Vector chỉ biết nội dung, không biết
-        # thời gian, nên các câu hỏi "quy định mới" hay "hiện hành"
-        # được giải quyết bằng đồ thị (Bước 2 của quy trình hòa hợp:
-        # vector tìm node -> graph duyệt các nút lân cận -> rerank gộp).
-        node_ids = self._enrich_with_graph_relations(
-            u, node_ids
-        )
+        with RuntimeStage("legal_graph_expansion", input_count=len(node_ids)) as _graph_stage:
+            node_ids = self._enrich_with_graph_relations(
+                u, node_ids
+            )
+            _graph_stage.data["output_count"] = len(node_ids)
         if tracer is not None:
             tracer.emit(
                 "graph_b1", OK,
@@ -1559,23 +1611,22 @@ class LegalRetrievalAgent:
                 data={"pool_after_b1": len(node_ids)},
             )
 
-        evidences = self.kg.evidence_for_many(node_ids)
+        with RuntimeStage("legal_evidence_fusion", input_count=len(node_ids)) as _fusion_stage:
+            evidences = self.kg.evidence_for_many(node_ids)
+            _fusion_stage.data["output_count"] = len(evidences)
         if tracer is not None:
             tracer.emit(
                 "merge", OK if evidences else EMPTY,
                 reason="merge/dedup: materialize node -> evidence (dedup theo node_id)",
                 data={"pool": len(node_ids), "n_evidence": len(evidences)},
             )
-        # P7: gap-filling — câu NHIỀU Ý: kiểm tra độ phủ, lấp ý chưa
-        # có căn cứ bằng cách chạy lại pipeline cho ý đó. Câu đơn ->
-        # lọc rẻ chặn trước, no-op (số eval không đổi).
-        evidences, gap_meta = self.decomposer.fill(
-            question, evidences, self._evidence_for_subquestion
-        )
-        self.last_gap_meta = gap_meta  # P7: để eval/đo quan sát
+
+        with RuntimeStage("legal_gap_fill", input_count=len(evidences)) as _gap_stage:
+            evidences, gap_meta = self.decomposer.fill(
+                question, evidences, self._evidence_for_subquestion
+            )
+        self.last_gap_meta = gap_meta
         if tracer is not None:
-            # Audit P-A: ánh xạ fidelity (câu đơn no-op = SKIPPED, không
-            # được KAI "INSUFFICIENT unknown" — bug trước fix).
             cov_state, cov_reason = coverage_state(gap_meta)
             tracer.emit(
                 "coverage", cov_state, reason=cov_reason,
@@ -1594,8 +1645,8 @@ class LegalRetrievalAgent:
                 confidence=decision.confidence,
                 follow_up=(
                     gap_meta.get("clarify")
-                    or "Chua tim thay quy dinh phu hop trong du lieu hien co. "
-                       "Ban hay neu ro so hieu van ban hoac dieu/khoan can tra."
+                    or "Chưa tìm thấy quy định phù hợp trong dữ liệu hiện có. "
+                       "Bạn hãy nêu rõ số hiệu văn bản hoặc điều/khoản cần tra."
                 ),
                 dataset=decision.datasets[0] if decision.datasets else None,
                 primary_evidence=[],
@@ -1616,22 +1667,11 @@ class LegalRetrievalAgent:
     def _needs_relation(
         self, evidences: list[Any], u: QueryUnderstanding
     ) -> bool:
-        """Có cần lớp Graphiti (quan hệ) không?
-
-        Cần trong 3 trường hợp:
-          1. intent là quan hệ (hieu_luc / time_travel / so_sanh)
-             -> vector không biết thời gian, bắt buộc đồ thị.
-          2. câu hỏi chứa từ khóa quan hệ (sửa/bãi bỏ/hướng dẫn).
-          3. nội bộ trả không ra evidence (graphiti làm fallback).
-        Ngược lại (câu nội dung thuần + đã có evidence) -> KHÔNG cần,
-        tránh fact quan hệ chen vào làm LLM bối rối.
-        """
-        # 1+2: intent đồ thị hoặc từ khóa quan hệ trong câu hỏi.
+        """Có cần lớp Graphiti (quan hệ) không?"""
         if u.intent in ("hieu_luc", "time_travel", "so_sanh"):
             return True
         if self._has_relation_keyword(u.query):
             return True
-        # 3: nội bộ rỗng -> dùng graphiti làm fallback.
         if not evidences:
             return True
         return False
@@ -1658,24 +1698,7 @@ class LegalRetrievalAgent:
         graphiti_facts: list[dict[str, Any]],
         anchor_node_ids: list[str] | None = None,
     ) -> tuple[list[Any], list[dict[str, Any]], float]:
-        """X2: rerank CHUNG trên pool đã gộp (nội bộ + graphiti).
-
-        Vì sao: reranker chỉ xếp hạng ứng viên FAISS; fact Graphiti
-        trước đây được "nhét" thêm vào prompt mà KHÔNG qua chấm điểm
-        -> LLM thấy văn bản lạ (vd 296/2026) nổi lên và trả sai, dù
-        fact đúng đã có trong pool.
-
-        Cơ chế: gom 2 nguồn thành 1 list candidate (mỗi candidate có
-        `text`), chấm bằng reranker, giữ top-K CHUNG. Sau đó tách lại
-        về 2 nhóm (nội bộ / graphiti) để dựng prompt như cũ.
-
-        - Node ANCHOR (điều/khoản người dùng nêu đích danh) LUÔN được
-          giữ lại, kể cả khi reranker đẩy xuống: đó là provision được
-          hỏi, không được bỏ vì có đoạn kháy về mặt ngữ nghĩa.
-        - Không có reranker (thiếu model / lỗi) -> giữ nguyên, KHÔNG
-          làm hỏng luồng (degrade an toàn, quyết định #12).
-        - Trả thêm điểm rerank CAO NHẤT (để phán OOD, X4).
-        """
+        """X2: rerank CHUNG trên pool đã gộp (nội bộ + graphiti)."""
         if not evidences and not graphiti_facts:
             return evidences, graphiti_facts, 0.0
 
@@ -1689,9 +1712,8 @@ class LegalRetrievalAgent:
                 boost = 1.0 if nid in anchor_ids else 0.0
                 out_int.append((boost - idx * 0.001, idx, r))
             out_int.sort(key=lambda x: x[0], reverse=True)
-            return [x[2] for x in out_int][: self.top_k], list(graphiti_facts or [])[: self.top_k], 0.0
+            return [x[2] for x in out_int][: self.top_k], [], 0.0
 
-        # Gom pool: mỗi item mang "_origin" để tách lại sau.
         pool: list[dict[str, Any]] = []
         for ev in evidences:
             pool.append({
@@ -1715,25 +1737,8 @@ class LegalRetrievalAgent:
             return evidences, graphiti_facts, 0.0
 
         best_score = max(float(r.get("score") or 0.0) for r in ranked)
-
-        # Giữ top-K chung (K = top_k của agent).
         ranked = ranked[: self.top_k]
 
-        out_internal: list[Any] = []
-        out_graphiti: list[dict[str, Any]] = []
-        for item in ranked:
-            origin = item.get("_origin")
-            if origin == "internal" and item.get("_ev") is not None:
-                out_internal.append(item["_ev"])
-            elif origin == "graphiti" and item.get("_gf") is not None:
-                out_graphiti.append(item["_gf"])
-
-        # PIN node anchor lên ĐẦU: user đã nêu đích danh provision
-        # (vd "Khoản 3 Điều 12 NĐ 168/2025") -> provision đó phải ở
-        # đầu prompt, dù reranker xếp nó sau provision cùng nội dung
-        # (provision của văn bản sửa đổi thường gần nghĩa hơn).
-        # Ngân sách top-k tính CẢ pin: pin dùng h slot -> còn
-        # top_k - h slot cho phần reranked (trần top-k quyết định #8).
         pinned: list[Any] = []
         pinned_ids: set[str] = set()
         if anchor_ids:
@@ -1745,7 +1750,6 @@ class LegalRetrievalAgent:
                 if nid in anchor_ids and nid not in pinned_ids:
                     pinned.append(ev)
                     pinned_ids.add(nid)
-            # Anchor có trong evidence mà reranker cắt -> vẫn pin.
             for ev in evidences:
                 nid = getattr(ev, "node_id", None) or ""
                 if nid in anchor_ids and nid not in pinned_ids:
@@ -1773,26 +1777,80 @@ class LegalRetrievalAgent:
 
         return pinned + out_internal, out_graphiti, best_score
 
+    def _polish_unified_message(
+        self,
+        original_question: str,
+        draft_text: str,
+        all_evidence: list[dict[str, Any]],
+        primary_evidence: list[dict[str, Any]],
+        *,
+        is_ood_only: bool = False,
+    ) -> str:
+        """Biên tập đầu ra thống nhất qua Luna, khóa chặt citation chống bịa."""
+        clean_draft = (draft_text or "").strip()
+        if not clean_draft:
+            return clean_draft
+        llm = getattr(self, "llm", None)
+        if llm is None or not getattr(llm, "available", lambda: False)():
+            return clean_draft
+        if is_ood_only:
+            prompt = (
+                "Bạn là Luna — trợ lý tra cứu pháp luật doanh nghiệp và thuế Việt Nam.\n"
+                "Người dùng vừa gửi câu hỏi ngoài phạm vi tra cứu pháp luật doanh nghiệp/thuế.\n"
+                f"Câu hỏi người dùng: {original_question}\n"
+                f"Nội dung cần truyền đạt: {clean_draft}\n\n"
+                "Hãy viết lại phản hồi ngắn gọn, tự nhiên, lịch sự bằng tiếng Việt, nêu rõ nội dung "
+                "này nằm ngoài phạm vi hỗ trợ pháp luật doanh nghiệp & thuế và gợi ý người dùng "
+                "đặt câu hỏi trong lĩnh vực này. Tuyệt đối không nêu số hiệu văn bản hay điều luật."
+            )
+        else:
+            prompt = (
+                "Bạn là Luna — trợ lý tra cứu pháp luật doanh nghiệp và thuế Việt Nam.\n"
+                "Hãy biên tập lại phần tổng hợp kết quả dưới đây thành câu trả lời mạch lạc, "
+                "đồng nhất văn phong, dễ đọc cho người dùng.\n\n"
+                f"Câu hỏi gốc: {original_question}\n\n"
+                f"Kết quả đã xác minh theo từng ý:\n{clean_draft}\n\n"
+                "QUY TẮC BẮT BUỘC:\n"
+                "1. Giữ nguyên đầy đủ nội dung pháp lý và tất cả trích dẫn văn bản/điều/khoản có trong bản nháp.\n"
+                "2. Tuyệt đối KHÔNG tự thêm số hiệu văn bản, số điều hoặc số khoản mới không có trong bản nháp.\n"
+                "3. Với ý ngoài phạm vi hỗ trợ (OOD) hoặc ý thiếu thông tin, giữ rõ thông báo tương ứng, không suy diễn.\n"
+                "4. Không chèn thẻ kỹ thuật kiểu [[INTENT:1]] trong câu trả lời cuối cùng."
+            )
+        try:
+            sp = getattr(llm, "set_purpose", None)
+            if sp:
+                sp("unified_synthesis")
+            polished = str(llm.complete(prompt) or "").strip()
+        except Exception:
+            return clean_draft
+        if not polished:
+            return clean_draft
+        if is_ood_only:
+            if re.search(r"\b\d{1,4}\s*/\s*\d{4}\s*/\s*[A-ZĐ0-9-]+\b", polished, re.I):
+                return clean_draft
+            return polished
+        unsupported = (
+            self._unsupported_document_citations(polished, all_evidence)
+            + self._unsupported_provision_citations(polished, primary_evidence)
+        )
+        if unsupported:
+            return clean_draft
+        return polished
+
     def _ood_answer(
         self,
         u: QueryUnderstanding,
         decision: RouteDecision,
         rerank_score: float,
+        original_question: str = "",
     ) -> LegalAnswer:
-        """Trả lời an toàn khi câu hỏi ngoài phạm vi DB (P7 X4).
-
-        Không để LLM sinh từ evidence mơ hồ -> giảm ảo giác. Cho
-        `follow_up` để dẫn user sang QueryRefiner (hỏi lại).
-        """
+        """Trả lời an toàn khi câu hỏi ngoài phạm vi DB (P7 X4)."""
         return LegalAnswer(
-            answer=OOD_NO_ANSWER_MESSAGE,
+            answer=OOD_OUT_OF_SCOPE_MESSAGE,
             evidence=[],
             route=decision.route,
             confidence=decision.confidence,
-            follow_up=(
-                "Bạn có thể nêu rõ số hiệu văn bản hoặc điều/khoản "
-                "cần tra không?"
-            ),
+            follow_up="",
             dataset=u.legal_group,
             metadata={
                 "ood": True,
@@ -1822,13 +1880,7 @@ class LegalRetrievalAgent:
         evidences: list[Any],
         per_intent: list[dict[str, Any]] | None = None,
     ) -> LegalAnswer:
-        """Ghép evidence -> prompt -> LLM -> câu trả lời kèm căn cứ.
-
-        F5b (mỗi ý = 1 câu đơn): nếu `per_intent` có >= 2 ý con -> xếp
-        hạng RIÊNG theo từng ý (rerank bằng câu con của ý đó, top-K/ý,
-        gộp có provenance) rồi mới LLM. 1 ý (câu đơn) -> nhánh cũ y hệt
-        (không đổi 1 bit).
-        """
+        """Ghép evidence -> prompt -> LLM -> câu trả lời kèm căn cứ."""
         is_multi_intent_plan = any(
             bool(item.get("_is_multi_intent_plan")) for item in (per_intent or [])
         )
@@ -1837,32 +1889,30 @@ class LegalRetrievalAgent:
                 question, u, decision, evidences, per_intent
             )
 
-        # Graphiti CHỈ khi câu hỏi đụng quan hệ (sửa/bãi bỏ/hướng dẫn/
-        # hiệu lực) HOẶC nội bộ không trả lời được (fallback).
-        # Câu nội dung thuần đã có đủ evidence -> BỎ graphiti (tránh
-        # fact quan hệ chen vào làm LLM bối rối).
-        if self._needs_relation(evidences, u):
+        # Rerank internal evidence first so Graphiti cannot rescue an OOD/low-score
+        # request. The final pass still ranks the admissible internal + Graphiti pool.
+        preflight_evidences, _, preflight_score = self._final_rerank(
+            question, evidences, [], anchor_node_ids=self._pin_ids(u)
+        )
+        has_anchor = bool(self._pin_ids(u))
+        preflight_ood = (
+            not has_anchor
+            and preflight_score > 0.0
+            and preflight_score < OOD_REJECT_THRESHOLD
+        )
+        if not preflight_ood and self._needs_relation(preflight_evidences, u):
             graphiti_text, graphiti_facts = self.graphiti_block(question)
         else:
             graphiti_text, graphiti_facts = "", []
 
-        # X2: GỘP (nội bộ + graphiti) -> reranker chấm CHUNG 1 thang ->
-        # cắt top-K. Nhờ vậy LLM không bị "mồi câu" (vd evidence 296/2026
-        # nổi lên vì không được chấm điểm so với fact sửa đúng).
-        # Anchor = provision NGƯỜI DÙNG NÊU ĐÍCH DANH (số hiệu + điều).
-        # Pin provision đó lên đầu prompt, cả 2 kiểu câu hỏi.
         evidences, graphiti_facts, rerank_score = self._final_rerank(
             question,
-            evidences,
+            preflight_evidences,
             graphiti_facts,
-            # PC-1: pin verified (degrade về anchor thô khi chưa phân loại /
-            # source không đủ interface — giữ đường cũ 0-diff).
             anchor_node_ids=self._pin_ids(u),
         )
-        # PC-1 (R12): OOD gate câu đơn dùng pin verified: vb CHẾT (đã
-        # verify) không còn trong pin -> gate hoạt động lại được; vb hợp
-        # lệ vẫn bypass như cũ. _pin_ids degrade về anchor thô khi
-        # _verified_pins rỗng (đường không LLM / fake KG).
+        if preflight_ood:
+            return self._ood_answer(u, decision, preflight_score, original_question=question)
         pins_single = self._pin_ids(u)
         tracer = getattr(self, "tracer", None)
         if tracer is not None:
@@ -1876,20 +1926,6 @@ class LegalRetrievalAgent:
                 },
             )
 
-        # X4: OOD check. Reranker (đã chấm cả pool) không cho điểm nào
-        # cao -> câu hỏi ngoài phạm vi DB (không có provision liên
-        # quan) -> CHẶN, trả "chưa có trong DB", KHÔNG bảo LLM bịa.
-        # Câu đã có anchor (user nêu đích danh provision) thì BỎ qua:
-        # anchor là bằng chứng đã có dữ liệu, không gọi là OOD.
-        #
-        # (P7 fix cũ — ĐÃ REVERT): từng thêm điều kiện "không có bằng
-        # chứng đồ thị" để cứu DN_051. Nhưng điều kiện đó RỘNG QUÁ: B1
-        # tìm được quan hệ trên provision gần nghĩa NGẪU NHIÊN (câu OOD
-        # vẫn có provision trong DB gần nghĩa) -> gate mở oan -> OOD
-        # tụt 100% xuống 40%. Cạnh cấp khoản (build mới) đã cứu DN_051
-        # theo cách đúng: B1 kéo đúng K24 (khoản ngắn) -> rerank chấm
-        # cao -> tự qua ngưỡng. Nên trả về gate nguyên trạng, chỉ dựa
-        # vào điểm rerank.
         if (
             not list(pins_single)
             and rerank_score > 0.0
@@ -1905,16 +1941,19 @@ class LegalRetrievalAgent:
                     ),
                     data={"best_score": round(rerank_score, 4)},
                 )
-            return self._ood_answer(u, decision, rerank_score)
+            return self._ood_answer(
+                u, decision, rerank_score, original_question=question
+            )
 
         status_block = self._status_block(
             [e.node_id for e in evidences], u
         )
         version_resolution = None
         if u.intent in ("hieu_luc", "time_travel"):
-            status_block, version_resolution = self._resolve_versions(
-                evidences, u, as_of_date=self._query_time
-            )
+            with RuntimeStage("legal_version_resolution", input_count=len(evidences)) as _version_stage:
+                status_block, version_resolution = self._resolve_versions(
+                    evidences, u, as_of_date=self._query_time
+                )
             if tracer is not None:
                 tracer.set_intent(question)
                 tracer.emit(
@@ -1931,22 +1970,21 @@ class LegalRetrievalAgent:
                 if tracer is not None:
                     tracer.set_intent(None)
             if not version_resolution.get("verified"):
+                prim = self._tag_evidence_group(evidences, "primary", "processed_kb")
+                ctx = self._filter_relevant_graphiti_facts(
+                    self._tag_evidence_group(graphiti_facts, "legal_context", "graphiti"),
+                    prim,
+                    u,
+                )
                 return LegalAnswer(
                     answer=(
                         "Chưa đủ căn cứ để kết luận hiệu lực theo thời điểm hỏi. "
                         "KG chỉ cung cấp trạng thái/các quan hệ đã ingest; cần "
                         "đối chiếu văn bản chính thức và phạm vi điều khoản."
                     ),
-                    evidence=(
-                        self._tag_evidence_group(evidences, "primary", "processed_kb")
-                        + self._tag_evidence_group(graphiti_facts, "legal_context", "graphiti")
-                    ),
-                    primary_evidence=self._tag_evidence_group(
-                        evidences, "primary", "processed_kb"
-                    ),
-                    legal_context=self._tag_evidence_group(
-                        graphiti_facts, "legal_context", "graphiti"
-                    ),
+                    evidence=prim + ctx,
+                    primary_evidence=prim,
+                    legal_context=ctx,
                     route=decision.route,
                     confidence=decision.confidence,
                     status_block=status_block,
@@ -1956,23 +1994,24 @@ class LegalRetrievalAgent:
                         "version_resolution": version_resolution,
                     },
                 )
-        # X7: BuildPrompt là call site duy nhất — nhận thẳng list Evidence
-        # (không phải context string), tự ghép block + status + graphiti.
-        prompt = build_legal_prompt(
-            question, evidences, status_block, graphiti_text
-        )
 
         primary_evidence = self._tag_evidence_group(
             evidences, "primary", "processed_kb"
         )
-        legal_context = self._tag_evidence_group(
+        raw_legal_context = self._tag_evidence_group(
             graphiti_facts, "legal_context", "graphiti"
         )
+        legal_context = self._filter_relevant_graphiti_facts(
+            raw_legal_context, primary_evidence, u
+        )
+        if not legal_context:
+            graphiti_text = ""
         all_evidence = primary_evidence + legal_context
 
-        # Fix C: query nêu đích danh (văn bản + điều) nhưng primary evidence
-        # không khớp anchor -> không đủ căn cứ, CHẶN kết luận (tránh bịa
-        # provision của điều/văn bản khác). Chỉ chặn khi anchor cụ thể.
+        prompt = build_legal_prompt(
+            question, evidences, status_block, graphiti_text
+        )
+
         if not self._anchor_match_ok(u, primary_evidence):
             return LegalAnswer(
                 answer=(
@@ -1997,13 +2036,12 @@ class LegalRetrievalAgent:
             )
 
         try:
-            _sp = getattr(self.llm, "set_purpose", None)
-            if _sp:
-                _sp("synthesis")
-            text = self.llm.complete(prompt)
-        except Exception as exc:
-            # LLM lỗi -> vẫn trả evidence để người dùng tự đọc, KHÔNG
-            # bịa nội dung (quyết định #12: trả lời phải grounded).
+            with RuntimeStage("legal_synthesis", input_count=len(all_evidence)) as _synth_stage:
+                _sp = getattr(self.llm, "set_purpose", None)
+                if _sp:
+                    _sp("synthesis")
+                text = self.llm.complete(prompt)
+        except Exception:
             fallback_text = self._grounded_fallback_text(
                 1, question, primary_evidence
             )
@@ -2027,10 +2065,11 @@ class LegalRetrievalAgent:
                 },
             )
 
-        unsupported = (
-            self._unsupported_document_citations(text, all_evidence)
-            + self._unsupported_provision_citations(text, primary_evidence)
-        )
+        with RuntimeStage("legal_evidence_validation", input_count=len(all_evidence)) as _validation_stage:
+            unsupported = (
+                self._unsupported_document_citations(text, all_evidence)
+                + self._unsupported_provision_citations(text, primary_evidence)
+            )
         if unsupported:
             return LegalAnswer(
                 answer=(
@@ -2050,6 +2089,13 @@ class LegalRetrievalAgent:
                 }},
             )
 
+        is_insufficient_answer = bool(
+            NO_EVIDENCE_MESSAGE in (text or "")
+            or (
+                "hiện chưa tìm thấy đủ căn cứ pháp lý" in (text or "").lower()
+                and "chưa thể đưa ra kết luận" in (text or "").lower()
+            )
+        )
         return LegalAnswer(
             answer=text,
             evidence=all_evidence,
@@ -2062,6 +2108,8 @@ class LegalRetrievalAgent:
             metadata={
                 "five_route": decision.five_route,
                 "pins": list(getattr(self, "_verified_pins", []) or []),
+                "abstain": is_insufficient_answer,
+                **({"retrieval_status": "INSUFFICIENT"} if is_insufficient_answer else {}),
                 "synthesis_validation": {"passed": True},
                 "claim_evidence_review": {
                     "status": "automatic_provision_linkage",
@@ -2076,11 +2124,7 @@ class LegalRetrievalAgent:
     def _unsupported_document_citations(
         answer: str, evidence: list[dict[str, Any]]
     ) -> list[str]:
-        """Reject explicit legal document numbers absent from retrieved sources.
-
-        This is a narrow deterministic citation check, not claim-level
-        faithfulness verification.
-        """
+        """Reject explicit legal document numbers absent from retrieved sources."""
         pattern = re.compile(r"\b\d{1,4}\s*/\s*\d{4}\s*/\s*[A-ZĐ0-9-]+\b", re.I)
 
         def canonical(value: str) -> str:
@@ -2120,17 +2164,12 @@ class LegalRetrievalAgent:
 
     @staticmethod
     def _anchor_match_ok(u: QueryUnderstanding, primary_evidence: list[dict[str, Any]]) -> bool:
-        """Fix C: query nêu đích danh (văn bản + điều) thì primary evidence
-        PHẢI có provision khớp anchor; nếu không, không được phép kết luận
-        (tránh evidence của điều/văn bản khác bị nâng thành primary).
-
-        Chỉ áp khi query có cả doc_numbers VÀ articles (anchor cụ thể).
-        Không đủ -> True (giữ đường cũ, không chặn nhầm)."""
+        """Fix C: query nêu đích danh (văn bản + điều) thì primary evidence phải khớp."""
         anchors = getattr(u, "anchors", None)
         if anchors is None:
             return True
-        docs = [str(d).strip() for d in (anchors.doc_numbers or []) if str(d).strip()]
-        articles = [str(a).strip() for a in (anchors.articles or []) if str(a).strip()]
+        docs = [str(d).strip() for d in (getattr(anchors, "doc_numbers", None) or []) if str(d).strip()]
+        articles = [str(a).strip() for a in (getattr(anchors, "articles", None) or []) if str(a).strip()]
         if not docs or not articles:
             return True
 
@@ -2177,7 +2216,6 @@ class LegalRetrievalAgent:
             articles.update(m.group(1) for m in article_re.finditer(citation))
             clauses = {str(metadata.get("khoan") or "").strip()}
             clauses = {c for c in clauses if c}
-            kind = str(item.get("kind") or item.get("node_type") or "")
             for doc_id in doc_ids:
                 if not doc_id:
                     continue
@@ -2228,7 +2266,6 @@ class LegalRetrievalAgent:
     ) -> str:
         """Chỉ chuẩn hóa document/article/clause có đúng evidence local."""
         normalized = section or ""
-        doc_re = re.compile(r"\b\d{1,4}\s*/\s*\d{4}\s*/\s*[A-ZĐ0-9-]+\b", re.I)
         for evidence in ranked:
             metadata = (
                 evidence.metadata if hasattr(evidence, "metadata")
@@ -2241,7 +2278,7 @@ class LegalRetrievalAgent:
             if not doc or not article:
                 continue
             pattern_doc = re.escape(doc.replace(" ", ""))
-            pattern_doc = pattern_doc.replace(r"/", r"\\s*/\\s*")
+            pattern_doc = pattern_doc.replace(r"/", r"\s*/\s*")
             article_patterns = (
                 rf"Điều\s+{re.escape(article)}\s*\(\s*{pattern_doc}\s*\)",
                 rf"Điều\s+{re.escape(article)}\s*{pattern_doc}",
@@ -2267,7 +2304,6 @@ class LegalRetrievalAgent:
         """Build a review ledger; citation matches are not proof of entailment."""
         doc_re = re.compile(r"\b\d{1,4}\s*/\s*\d{4}\s*/\s*[A-ZĐ0-9-]+\b", re.I)
         article_re = re.compile(r"(?:điều|dieu)\s*(\d+)\b", re.I)
-        clause_re = re.compile(r"(?:khoản|khoan)\s*(\d+)\b", re.I)
         explicit_clause_re = re.compile(
             r"(?:\[\s*)?(?:Điều|dieu)\s*(\d+)\s*"
             r"(?:Khoản|khoan)\s*(\d+)\s*(?:\(?[^)\n]*?\)?)?",
@@ -2338,13 +2374,7 @@ class LegalRetrievalAgent:
         pool: list[Any],
         anchor_ids: list[str] | None = None,
     ) -> tuple[list[Any], float]:
-        """F5b: xếp hạng pool evidence RIÊNG bằng câu con (sub_query) của ý.
-
-        Điểm khác vs `_final_rerank`: signal là **câu con của ý đó** (sắc,
-        đúng điều/khoản cần tìm), KHÔNG phải câu gộp trừu tượng. Trả
-        (top-K của ý, điểm rerank cao nhất). Không reranker / lỗi -> giữ
-        nguyên thứ tự (degrade an toàn, không crash, không bịa).
-        """
+        """F5b: xếp hạng pool evidence RIÊNG bằng câu con (sub_query) của ý."""
         anchor_ids = set(anchor_ids or [])
         tracer = getattr(self, "tracer", None)
         intent_id = str(getattr(self, "_active_intent_id", "") or "")
@@ -2385,7 +2415,6 @@ class LegalRetrievalAgent:
                   "post_rerank_pre_topk")
         best = max(float(r.get("score") or 0.0) for r in ranked)
         ranked_top = ranked[: self.top_k]
-        # Pin anchor của ý con (sub_query nêu đích danh điều/khoản) lên đầu.
         pinned: list[Any] = []
         pinned_ids: set[str] = set()
         if anchor_ids:
@@ -2397,7 +2426,7 @@ class LegalRetrievalAgent:
                 if nid in anchor_ids and nid not in pinned_ids:
                     pinned.append(ev)
                     pinned_ids.add(nid)
-            for e in pool:  # anchor trong pool mà reranker cắt -> vẫn pin.
+            for e in pool:
                 nid = getattr(e, "node_id", None) or ""
                 if nid in anchor_ids and nid not in pinned_ids:
                     pinned.append(e)
@@ -2418,61 +2447,22 @@ class LegalRetrievalAgent:
     def _intent_verdict(
         it: dict[str, Any], intent_anchors: list[str], intent_ood: bool
     ) -> str:
-        """P-B (B1 + điều chỉnh #3): intent_verdict (KẾT LUẬN CUỐI) của 1 ý.
-
-        Hai trục riêng: `execution` (OK/EMPTY/FAILED, trung gian) là INPUT;
-        verdict (COVERED/OOD/INSUFFICIENT/FAILED) là KẾT LUẬN. KHÔNG đánh
-        đồng. OOD CHỈ khi gate F5b `intent_ood` (đầy đủ: không anchor +
-        rerank best<ngưỡng) — KHÔNG dùng riêng rerank score (điều chỉnh #3).
-
-        Ưu tiên (§13.3):
-          1. COVERED (required evidence đã đủ) -> COVERED, BỀN (không bị lỗi
-             bước phụ xóa — điều chỉnh #3).
-          2. execution = FAILED (lỗi THỰC khi fill) -> FAILED.
-          3. status = "stopped" (no-progress) + pending:
-             - "ood_gate": gate F5b xác nhận -> OOD; không xác nhận ->
-               INSUFFICIENT (B1: không tự kết luận OOD).
-             - "insufficient" (required node có thật trong KG mà chưa kéo
-               về) -> INSUFFICIENT (KHÔNG OOD — provision có thật).
-             - "failed" -> FAILED.
-          4. intent chưa stopped nhưng vẫn không covered (open) -> INSUFFICIENT.
-        """
-        from agents.QueryDecomposer import (
-            VERDICT_COVERED,
-            VERDICT_FAILED,
-            VERDICT_INSUFFICIENT,
-            VERDICT_OOD,
-        )
-
+        """P-B (B1 + điều chỉnh #3): intent_verdict (KẾT LUẬN CUỐI) của 1 ý."""
         status = str(it.get("status") or "")
         execution = str(it.get("execution") or "")
         pending = it.get("pending")
-        # (1) COVERED: required evidence đủ trong pool.
         if status == "covered" and execution not in ("FAILED", "ERROR"):
             return VERDICT_COVERED
-        # (2) Lỗi THỰC khi fill -> không kết luận được (điều chỉnh #3:
-        #     không đánh đồng "không tìm thấy" (EMPTY) với FAILED).
         if execution in ("FAILED", "ERROR") or pending in ("failed", "error"):
             return VERDICT_FAILED
-        # (3) stopped (no-progress):
         if status == "stopped":
             if pending == "ood_gate":
-                # B1: OOD CHỈ khi gate F5b xác nhận (intent_ood), còn không
-                # -> INSUFFICIENT (căn cứ chưa đủ để khẳng định "không có").
                 return VERDICT_OOD if intent_ood else VERDICT_INSUFFICIENT
             if pending == "insufficient":
-                # Retrieval rỗng ở nhánh pre-planned cũng ghi pending=
-                # "insufficient" trước khi chạy gate theo intent. Nếu gate
-                # xác nhận OOD và intent không có legal anchor, giữ verdict
-                # OOD; nhưng provision được nêu đích danh vẫn là INSUFFICIENT.
                 if intent_ood and not intent_anchors:
                     return VERDICT_OOD
                 return VERDICT_INSUFFICIENT
-            # pending rỗng/khác -> mặc định an toàn INSUFFICIENT (không bịa OOD).
             return VERDICT_INSUFFICIENT
-        # (4) open (chưa stopped, chưa covered): intent hợp lệ, chưa đủ căn cứ.
-        # (CÓ anchor nhưng chưa covered vẫn INSUFFICIENT, không OOD — vì
-        #  anchor = người dùng nêu provision, chắc chắn có trong DB.)
         return VERDICT_INSUFFICIENT
 
     def _synthesis_budget(
@@ -2540,19 +2530,9 @@ class LegalRetrievalAgent:
         evidences: list[Any],
         per_intent: list[dict[str, Any]],
     ) -> LegalAnswer:
-        """F5b: mỗi ý con rerank RIÊNG bằng câu con của nó, top-K/ý, gộp
-        có provenance; OOD **theo từng ý** (không kéo thụt cả câu).
-
-        - evidence pool truyền vào = pool gộp từ `fill()` (mỗi ý đã gắn
-          `node_ids` = seed + evidence ý đó tự sinh). Lấy lại pool của ý
-          bằng `node_ids`, rerank bằng `sub_query` (signal sắc của ý).
-        - Ý OOD (không anchor + điểm rerank thấp) -> đánh dấu, LLM được
-          nhắc "nói rõ chưa có trong dữ liệu", KHÔNG bịa.
-        - Gộp các top-K/ý (dedup node_id) -> prompt từng ý + citation từng ý.
-        """
+        """F5b: mỗi ý con rerank RIÊNG bằng câu con của nó, tổng hợp thống nhất."""
         from retrieval.AnchorVerifier import ROUTE_ANCHOR_UNRESOLVED
 
-        # 5-element: (sub_q, ranked, best, intent_ood, intent_unresolved)
         per_intent_result: list[tuple[str, list[Any], float, bool, bool]] = []
         merged: list[Any] = []
         merged_ids: set[str] = set()
@@ -2585,11 +2565,6 @@ class LegalRetrievalAgent:
             ]
             sub_u = understand(sub_q)
             intent_anchors = list(anchor_node_ids(sub_u))
-            # PC-1 (R11/R12): MỖI intent tự verify-by-level (5-route).
-            # intent UNRESOLVED (anchor chết đã verify: vb/điều/khoản không
-            # có trong KG) KHÔNG kéo thụt intent lành — pool per-intent giữ
-            # nguyên (F5b). Verified pin chỉ dùng khi intent resolve được;
-            # intent unresolved -> KHÔNG pin anchor bịa (chống bịa node).
             i_five, i_pins = self._five_route_for_intent(sub_q)
             intent_unresolved = i_five == ROUTE_ANCHOR_UNRESOLVED
             pin_ids: list[str] = []
@@ -2600,29 +2575,22 @@ class LegalRetrievalAgent:
                         pin_ids.append(p)
             pin_ids_by_intent[str(it.get("intent_id") or sub_q)] = list(pin_ids)
             ranked, best = self._rerank_intent(sub_q, pool, pin_ids)
-            if self._needs_relation(ranked, sub_u):
-                context_by_intent[sub_q] = self.graphiti_block(sub_q)
-            else:
-                context_by_intent[sub_q] = ("", [])
-            # OOD theo từng ý (giống gate câu đơn, nhưng riêng intent).
-            # DÙNG intent_anchors GỐC (không phải pin_ids) cho gate:
-            # intent unresolved CÓ anchor bịa -> không gọi là OOD (đúng
-            # §14.1: UNRESOLVED ≠ OOD, là follow-up).
             intent_ood = (
                 not intent_anchors
                 and best > 0.0
                 and best < OOD_REJECT_THRESHOLD
             )
-            # P-B (B1 + #3): finalize intent_verdict (kết luận cuối) từ
-            # decomposer (status/execution/pending) + gate F5b + execution.
-            # KHÔNG đổi prompt/đáp (đó là P-C) — verdict chỉ ghi trace.
             verdict = self._intent_verdict(it, intent_anchors, intent_ood)
             verdict_by_intent[sub_q] = verdict
+            # OOD verdict phải được xác định trước Graphiti: relation keyword
+            # không được bypass planner/semantic gate hoặc biến OOD thành in-domain.
+            if verdict != "OOD" and ranked and self._needs_relation(ranked, sub_u):
+                context_by_intent[sub_q] = self.graphiti_block(sub_q)
+            else:
+                context_by_intent[sub_q] = ("", [])
             if tracer is not None:
                 intent_id = str(it.get("intent_id") or "")
                 tracer.set_intent(intent_id or sub_q)
-                # B2: chỉ GHI NHẬN tín hiệu thô (collector cho P-D), không
-                # gọi là "xác suất", không thêm LLM call. OOD = gate F5b.
                 tracer.emit(
                     "rerank_per_intent",
                     OK if pool else EMPTY,
@@ -2637,14 +2605,11 @@ class LegalRetrievalAgent:
                         "ranked": len(ranked),
                         "best": round(best, 4),
                         "ood": intent_ood,
-                        # PC-1: 5-route + unresolved (không đánh đồng OOD).
                         "five_route": i_five,
                         "unresolved": intent_unresolved,
-                        # Trục verdict + execution (không đánh đồng).
                         "verdict": verdict,
                         "execution": str(it.get("execution") or ""),
                         "status": str(it.get("status") or ""),
-                        # B2 signals (6 tín hiệu thô, KHÔNG composite):
                         "signals": {
                             "rerank_best_score": round(best, 4),
                             "ood_decision": intent_ood,
@@ -2667,7 +2632,7 @@ class LegalRetrievalAgent:
                 (sub_q, ranked, best, intent_ood, intent_unresolved)
             )
         if tracer is not None:
-            tracer.set_intent(None)  # về pipeline chung
+            tracer.set_intent(None)
 
         if not merged:
             verdicts = [
@@ -2714,7 +2679,9 @@ class LegalRetrievalAgent:
                     reason="mọi intent đều OOD / pool rỗng -> không bịa",
                     data={},
                 )
-            answer = self._ood_answer(u, decision, 0.0)
+            answer = self._ood_answer(
+                u, decision, 0.0, original_question=question
+            )
             answer.metadata.update({
                 "intent_verdicts": verdicts,
                 "intent_verdicts_by_id": {
@@ -2725,7 +2692,6 @@ class LegalRetrievalAgent:
             })
             return answer
 
-        # Resolve status using only each intent's ranked pool and query time.
         version_resolution: dict[str, Any] = {"by_intent": {}}
         for idx, (sub_q, ranked, _best, _ood, _unres) in enumerate(per_intent_result):
             sub_u = understand(sub_q)
@@ -2768,78 +2734,33 @@ class LegalRetrievalAgent:
                 prior_context = (prior_context + f"\n[Ý {idx + 1}: TRẠNG THÁI CHƯA ĐƯỢC XÁC MINH BẰNG NGUỒN PHÁP LÝ CHÍNH THỨC; KHÔNG KẾT LUẬN]").strip()
             context_by_intent[sub_q] = (prior_context, prior_facts)
 
-        # Prompt: mỗi ý 1 section + citation riêng; ý OOD/UNRESOLVED
-        # nói rõ "không có trong dữ liệu" (không bịa).
-        blocks = [
-            "Câu hỏi gồm NHIỀU Ý CON dưới đây. Hãy trả lời TỪNG Ý CON, mỗi ý "
-            "kèm căn cứ pháp lý (citation) CỦA Ý ĐÓ. Ý con nào có nhãn "
-            "(KHÔNG CÓ CĂN CỨ TRONG DỮ LIỆU) -> nói rõ chưa tìm được quy "
-            "định trong dữ liệu, TUYỆT ĐỐI KHÔNG bịa. Ý con nào có nhãn "
-            "(ANCHOR CHƯA XÁC ĐỊNH ĐƯỢC) -> điều/khoản/văn bản được nêu "
-            "không có trong dữ liệu, nói rõ điều đó + hỏi lại người dùng "
-            "nêu rõ thông tin, TUYỆT ĐỐI KHÔNG bịa provision."
-        ]
-        for position, (sub_q, ranked, _best, intent_ood, intent_unres) in enumerate(per_intent_result, start=1):
-            header = f"=== Ý CON: {sub_q}"
-            if intent_ood:
-                header += " (KHÔNG CÓ CĂN CỨ TRONG DỮ LIỆU)"
-            elif intent_unres:
-                header += " (ANCHOR CHƯA XÁC ĐỊNH ĐƯỢC)"
-            elif verdict_by_intent.get(sub_q) == "INSUFFICIENT":
-                header += " (INSUFFICIENT: CHƯA ĐỦ EVIDENCE)"
-            elif verdict_by_intent.get(sub_q) == "FAILED":
-                header += " (FAILED: RETRIEVAL ERROR)"
-            blocks.append(f"[[INTENT:{position}]]\n{header}")
-            blocks.append(
-                format_evidence_block(ranked) if ranked
-                else "(không có căn cứ nào phù hợp)"
-            )
-            context_text = context_by_intent.get(sub_q, ("", []))[0]
-            if context_text:
-                blocks.extend([
-                    "Legal Context (Graphiti; chỉ tham khảo quan hệ, không phải primary evidence):",
-                    context_text,
-                ])
-        context_block = "\n\n".join(blocks)
-        context_block += (
-            "\n\nĐỊNH DẠNG BẮT BUỘC: trả lời từng ý riêng, giữ nguyên đúng một dòng "
-            "marker [[INTENT:1]], [[INTENT:2]], ... ở đầu phần tương ứng; "
-            "không gộp hoặc bỏ marker."
-        )
-        required_citation_lines: list[str] = []
-        for position, (_sub_q, ranked, _best, _ood, _unres) in enumerate(per_intent_result, start=1):
-            citations = list(dict.fromkeys(
-                str(getattr(e, "citation", "") or "")
-                for e in ranked
-                if getattr(e, "citation", None)
-            ))
-            if citations:
-                required_citation_lines.append(
-                    f"[[INTENT:{position}]] PHẢI CÓ CITATION TRONG NỘI BỘ Ý NÀY: "
-                    + " | ".join(citations)
-                )
-        if required_citation_lines:
-            context_block += (
-                "\n\nPER-INTENT CITATION LOCK:\n"
-                + "\n".join(required_citation_lines)
-                + "\nKhông viện dẫn provision từ intent khác. "
-                  "Nếu citation khóa không xuất hiện trong evidence của intent đó, "
-                  "không được bịa hoặc suy ra citation thay thế."
-            )
-        context_block += (
-            "\n\nLEGAL PROVENANCE RULES: For each intent, state each retrieved provision "
-            "separately with its own document number, article, clause, and citation. "
-            "Do not merge original provision text with amendment text or present an amendment "
-            "as replacing the whole original provision unless the source explicitly proves "
-            "that scope. Keep graph status/effective-date findings separate from legal text; "
-            "a graph relation alone is not official-source (T2) verification."
-        )
         prov: dict[str, list[int]] = {}
         for idx, (_sq, ranked, _b, _o, _u) in enumerate(per_intent_result):
             for e in ranked:
                 nid = getattr(e, "node_id", None) or ""
                 if nid:
                     prov.setdefault(nid, []).append(idx)
+
+        primary_evidence = self._tag_evidence_group(
+            merged, "primary", "processed_kb"
+        )
+        for item in primary_evidence:
+            nid = str(item.get("node_id") or "")
+            item.setdefault("metadata", {})["intent_indices"] = prov.get(nid, [])
+
+        raw_context_items: list[dict[str, Any]] = []
+        for idx, (_sub_q, (_context_text, facts)) in enumerate(context_by_intent.items()):
+            for fact in self._tag_evidence_group(
+                facts, "legal_context", "graphiti"
+            ):
+                fact["metadata"] = {
+                    **(fact.get("metadata") or {}), "intent_index": idx,
+                }
+                raw_context_items.append(fact)
+
+        legal_context = self._filter_relevant_graphiti_facts(
+            raw_context_items, primary_evidence, u
+        )
         all_evidence: list[dict[str, Any]] = []
         for e in merged:
             d = e.to_dict()
@@ -2848,30 +2769,13 @@ class LegalRetrievalAgent:
                 "intent_indices": prov.get(getattr(e, "node_id", None) or "", []),
             }
             all_evidence.append(d)
-        for idx, (_sub_q, (_context_text, facts)) in enumerate(context_by_intent.items()):
-            for fact in self._tag_evidence_group(
-                facts, "legal_context", "graphiti"
-            ):
-                fact["metadata"] = {
-                    **(fact.get("metadata") or {}), "intent_index": idx,
-                }
-                all_evidence.append(fact)
-        primary_evidence = self._tag_evidence_group(
-            merged, "primary", "processed_kb"
-        )
-        for item in primary_evidence:
-            nid = str(item.get("node_id") or "")
-            item.setdefault("metadata", {})["intent_indices"] = prov.get(nid, [])
-        legal_context = [e for e in all_evidence if e.get("evidence_class") == "legal_context"]
+        all_evidence.extend(legal_context)
 
-        # Per-intent status is embedded only in that intent's section above.
         status_block = ""
-        # X7: context_block DÃY ĐÃ ghép thủ công (header từng ý + OOD label)
-        # -> gọi bản TEXT builder (agents.prompts), KHÔNG phải bản LIST
-        # (utils.BuildPrompt tự format_evidence_block). Truyền string vào
-        # bản list sẽ bị iterate từng ký tự -> crash ev.citation.
-        intent_sections: list[str] = []
+        intent_sections_map: dict[int, str] = {}
         budget_by_intent: dict[int, list[Any]] = {}
+        llm_jobs: list[tuple[int, str, list[Any], str]] = []
+
         for position, (sub_q, ranked, _best, intent_ood, intent_unresolved) in enumerate(
             per_intent_result, start=1
         ):
@@ -2882,7 +2786,11 @@ class LegalRetrievalAgent:
                 and verdict in {VERDICT_INSUFFICIENT, VERDICT_FAILED}
             ):
                 if intent_ood:
-                    section = f"[[INTENT:{position}]]\n{NO_EVIDENCE_MESSAGE}"
+                    section = (
+                        f"[[INTENT:{position}]]\n"
+                        f"Nội dung này ({sub_q}) nằm ngoài phạm vi hỗ trợ tra cứu pháp luật "
+                        "doanh nghiệp và thuế của hệ thống."
+                    )
                 elif intent_unresolved:
                     section = (
                         f"[[INTENT:{position}]]\nKhông tìm thấy provision đã nêu trong dữ liệu. "
@@ -2894,7 +2802,7 @@ class LegalRetrievalAgent:
                         if verdict == VERDICT_INSUFFICIENT
                         else f"[[INTENT:{position}]]\nKhông thể truy xuất ý này do lỗi kỹ thuật."
                     )
-                intent_sections.append(section)
+                intent_sections_map[position] = section
                 continue
 
             intent_index = position - 1
@@ -2920,30 +2828,58 @@ class LegalRetrievalAgent:
             prompt = build_legal_prompt_text(
                 sub_q, block, "", ""
             )
+            llm_jobs.append((position, sub_q, budget, prompt))
+
+        def _synth_one(job: tuple[int, str, list[Any], str]) -> tuple[int, str]:
+            pos, sq, bdg, prm = job
             try:
                 _sp = getattr(self.llm, "set_purpose", None)
                 if _sp:
                     _sp("synthesis_per_intent")
-                answer = self.llm.complete(prompt)
-                answer = str(answer or "").strip()
-                if not answer:
+                ans = str(self.llm.complete(prm) or "").strip()
+                if not ans:
                     raise RuntimeError("empty synthesis output")
             except Exception:
-                answer = self._grounded_fallback_text(
-                    position, sub_q, budget
-                )
+                try:
+                    compact_block = (
+                        f"[[INTENT:{pos}]]\n=== Ý CON ===\n{sq}\n\n"
+                        f"=== CĂN CỨ RIÊNG CỦA Ý ===\n"
+                        f"{format_evidence_block(bdg[:3]) if bdg else '(không có căn cứ)'}"
+                    )
+                    _sp = getattr(self.llm, "set_purpose", None)
+                    if _sp:
+                        _sp("synthesis_per_intent")
+                    ans = str(self.llm.complete(build_legal_prompt_text(sq, compact_block, "", "")) or "").strip()
+                    if not ans:
+                        raise RuntimeError("empty retry synthesis output")
+                except Exception:
+                    ans = self._grounded_fallback_text(pos, sq, bdg)
             generic_answer = re.search(
                 r"(?i)chưa thể xác nhận riêng ý này|không thể xác nhận riêng ý này|"
                 r"citation không khớp evidence",
-                answer,
+                ans,
             )
-            if generic_answer and budget:
-                answer = self._grounded_fallback_text(
-                    position, sub_q, budget
-                )
-            if not answer.lstrip().startswith(f"[[INTENT:{position}]]"):
-                answer = f"[[INTENT:{position}]]\n{answer}"
-            intent_sections.append(answer)
+            if generic_answer and bdg:
+                ans = self._grounded_fallback_text(pos, sq, bdg)
+            if not ans.lstrip().startswith(f"[[INTENT:{pos}]]"):
+                ans = f"[[INTENT:{pos}]]\n{ans}"
+            return pos, ans
+
+        if len(llm_jobs) >= 2:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(llm_jobs))) as pool:
+                for pos, ans in pool.map(_synth_one, llm_jobs):
+                    intent_sections_map[pos] = ans
+        else:
+            for job in llm_jobs:
+                pos, ans = _synth_one(job)
+                intent_sections_map[pos] = ans
+
+        intent_sections = [
+            intent_sections_map[pos]
+            for pos in range(1, len(per_intent_result) + 1)
+            if pos in intent_sections_map
+        ]
 
         text = "\n\n".join(intent_sections)
 
@@ -2955,7 +2891,6 @@ class LegalRetrievalAgent:
                 end = marker_matches[idx + 1].start() if idx + 1 < len(marker_matches) else len(text)
                 sections[int(found.group(1))] = text[found.end():end].strip()
         else:
-            # Backward-compatible parser for the prior numbered answer format.
             numbered = list(re.finditer(r"(?im)^\s*\u00dd\s*(\d+)[.)]\s*", text or ""))
             for idx, found in enumerate(numbered):
                 end = numbered[idx + 1].start() if idx + 1 < len(numbered) else len(text)
@@ -2990,8 +2925,10 @@ class LegalRetrievalAgent:
                     local_primary = self._tag_evidence_group(intent_budget, "primary", "processed_kb")
                     raw_ctx = context_by_intent.get(sub_q)
                     ctx_facts = raw_ctx[1] if isinstance(raw_ctx, tuple) and len(raw_ctx) > 1 else []
-                    local_graphiti = self._tag_evidence_group(
-                        list(ctx_facts or []), "legal_context", "graphiti"
+                    local_graphiti = self._filter_relevant_graphiti_facts(
+                        self._tag_evidence_group(list(ctx_facts or []), "legal_context", "graphiti"),
+                        local_primary,
+                        understand(sub_q),
                     )
                     local_all = local_primary + local_graphiti
                     unsupported = (
@@ -3003,7 +2940,19 @@ class LegalRetrievalAgent:
                 validated_sections.append(section)
                 if position <= len(per_intent):
                     per_intent[position - 1]["answer"] = section
-            text = "\n\n".join(validated_sections)
+            if len(validated_sections) >= 2:
+                formatted_parts: list[str] = []
+                for idx, (sec, (sub_q, _, _, _, _)) in enumerate(
+                    zip(validated_sections, per_intent_result), start=1
+                ):
+                    cleaned_sec = re.sub(r"^\s*\[\[INTENT:\d+\]\]\s*", "", sec).strip()
+                    if re.match(r"^(?:Ý\s*\d+\s*[:.])", cleaned_sec, re.I):
+                        formatted_parts.append(cleaned_sec)
+                    else:
+                        formatted_parts.append(f"Ý {idx}. {sub_q}\n{cleaned_sec}")
+                text = "\n\n".join(formatted_parts)
+            else:
+                text = "\n\n".join(validated_sections)
         else:
             unsupported = (
                 self._unsupported_document_citations(text, all_evidence)
@@ -3013,9 +2962,6 @@ class LegalRetrievalAgent:
                 text = "Chưa thể kiểm tra citation riêng từng intent vì câu trả lời thiếu marker phân tách ý."
                 unsupported_by_intent["unparsed"] = unsupported
 
-        # PC-1 (R12): intent UNRESOLVED (anchor chết đã verify) -> follow-up
-        # hỏi lại phần thiếu, KHÔNG bịa provision. Phần intent lành vẫn được
-        # trả (không pull-down). Chỉ gộp follow-up khi CÓ intent unresolved.
         unres = [sq for (sq, _r, _b, _o, un) in per_intent_result if un]
         insufficient = [
             sq for sq, verdict in verdict_by_intent.items()
@@ -3026,10 +2972,9 @@ class LegalRetrievalAgent:
             if verdict == "FAILED"
         ]
         unres_follow = (
-            "MỘT số ý con chưa xác định được điều/khoản/văn bản nêu trong "
-            "dữ liệu (điểm đánh dấu ANCHOR CHƯA XÁC ĐỊNH ĐƯỢC phía trên). "
-            "Bạn có thể nêu rõ lại số hiệu văn bản hoặc điều/khoản cho từng "
-            "ý đó không?"
+            "Một số ý con chưa xác định được điều/khoản/văn bản nêu trong "
+            "dữ liệu. Bạn có thể nêu rõ lại số hiệu văn bản hoặc điều/khoản "
+            "cho từng ý đó không?"
             if unres
             else ""
         )
@@ -3084,6 +3029,7 @@ class LegalRetrievalAgent:
                 "version_resolution": version_resolution,
             },
         )
+
 
 __all__ = [
     "DEFAULT_RERANK_TOP_N",

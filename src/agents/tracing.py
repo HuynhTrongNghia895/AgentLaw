@@ -20,10 +20,112 @@ khi tracing bật.
 
 from __future__ import annotations
 
+import contextvars
 import itertools
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+
+# Per-request context; safe across concurrent threads/tasks without global mutable state.
+_active_runtime: contextvars.ContextVar["RuntimeTrace | None"] = contextvars.ContextVar(
+    "agentlaw_runtime_trace", default=None
+)
+
+
+def set_runtime_trace(trace: "RuntimeTrace | None") -> contextvars.Token:
+    return _active_runtime.set(trace)
+
+
+def reset_runtime_trace(token: contextvars.Token) -> None:
+    _active_runtime.reset(token)
+
+
+def current_runtime_trace() -> "RuntimeTrace | None":
+    return _active_runtime.get()
+
+
+@dataclass
+class RuntimeTrace:
+    request_id: str
+    started_at: float = field(default_factory=time.perf_counter)
+    events: list[dict[str, Any]] = field(default_factory=list)
+
+    def event(self, kind: str, **data: Any) -> None:
+        # Only metadata/counters: callers must not pass question, prompt, response, or secrets.
+        try:
+            self.events.append({
+                "kind": kind,
+                "request_id": self.request_id,
+                "duration_ms": data.pop("duration_ms", None),
+                **data,
+            })
+        except Exception:
+            pass
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "total_ms": int((time.perf_counter() - self.started_at) * 1000),
+            "events": list(self.events),
+        }
+
+
+# Atomic sub-operation events whose durations are already recorded by lower
+# modules (Reranker, Neo4jClient, GraphitiBridge, llm, WebSearchAgent). A
+# stage that WRAPS these calls must not add their durations again, so the
+# stage's exclusive time is computed by diffing the events added in its window.
+_CHILD_KINDS = {"reranker", "neo4j_query", "graphiti_search", "llm_provider", "web_run"}
+
+
+class RuntimeStage:
+    """Inclusive timing boundary for a pipeline stage.
+
+    Emits one event on exit with:
+    - inclusive_ms : total wall time of the stage (includes wrapped child calls)
+    - exclusive_ms : inclusive minus the durations of child sub-operations
+                     recorded inside the window (avoids double counting)
+    - status : ok / error / skipped (skipped when caller raises StageSkip)
+    """
+
+    def __init__(self, kind: str, **data: Any) -> None:
+        self.kind, self.data = kind, data
+        self.started = time.perf_counter()
+        trace = current_runtime_trace()
+        self._trace = trace
+        self._baseline = len(trace.events) if trace is not None else 0
+        self._skip = False
+
+    def skip(self, status: str = "skipped", reason: str = "") -> None:
+        self._skip = True
+        self.data.setdefault("status", status)
+        if reason:
+            self.data.setdefault("reason", reason)
+
+    def _child_ms(self) -> int:
+        if self._trace is None:
+            return 0
+        total = 0
+        for ev in self._trace.events[self._baseline:]:
+            if ev.get("kind") in _CHILD_KINDS:
+                total += int(ev.get("duration_ms") or 0)
+        return total
+
+    def __enter__(self) -> "RuntimeStage":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        inclusive = int((time.perf_counter() - self.started) * 1000)
+        exclusive = max(0, inclusive - self._child_ms())
+        status = "error" if exc_type else ("skipped" if self._skip else "ok")
+        payload = dict(self.data)
+        payload.setdefault("measurement", "inclusive")
+        payload.setdefault("status", status)
+        payload["inclusive_ms"] = inclusive
+        payload["exclusive_ms"] = exclusive
+        trace = current_runtime_trace()
+        if trace is not None:
+            trace.event(self.kind, **payload)
 
 from .llm import BaseLLM
 
@@ -210,6 +312,11 @@ class TracedLLM(BaseLLM):
     def complete(self, prompt: str) -> str:
         rec = self._rec
         t0 = time.perf_counter()
+        runtime = current_runtime_trace()
+        provider = getattr(self._inner, "name", type(self._inner).__name__)
+        model = getattr(self._inner, "model", None)
+        if runtime is not None:
+            runtime.event("llm_start", provider=provider, model=model, purpose=getattr(self, "_purpose_override", None) or self._purpose)
         purpose = getattr(self, "_purpose_override", None) or self._purpose
         self._purpose_override = None  # reset sau khi đọc (không rò rỉ sang call sau)
         try:
@@ -227,6 +334,10 @@ class TracedLLM(BaseLLM):
                 ))
             except Exception as rec_exc:  # noqa: BLE001
                 rec.errors.append(f"llm log: {rec_exc}")
+            if runtime is not None:
+                runtime.event("llm_end", provider=provider, model=model,
+                              purpose=purpose, duration_ms=int((time.perf_counter() - t0) * 1000),
+                              status="error", retry_count=0)
             raise
         try:
             rec.llm_calls.append(LLMCall(
@@ -239,6 +350,10 @@ class TracedLLM(BaseLLM):
         except Exception as rec_exc:  # noqa: BLE001 — lỗi recorder không
             # lan ra, không đổi kết quả, không che lỗi LLM.
             rec.errors.append(f"llm log: {rec_exc}")
+        if runtime is not None:
+            runtime.event("llm_end", provider=provider, model=model,
+                          purpose=purpose, duration_ms=int((time.perf_counter() - t0) * 1000),
+                          status="ok", retry_count=0)
         return out
 
 
@@ -282,4 +397,9 @@ __all__ = [
     "TracedLLM",
     "TraceRecorder",
     "coverage_state",
+    "RuntimeTrace",
+    "RuntimeStage",
+    "current_runtime_trace",
+    "set_runtime_trace",
+    "reset_runtime_trace",
 ]

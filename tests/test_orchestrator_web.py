@@ -94,6 +94,9 @@ def _web_result(so_hieu: str = "", date: str = "", available: bool = True):
             content=f"Văn bản {so_hieu} ban hành ngày {date}. Nội dung web.",
             date=date,
             authority_tier="official",
+            relevance_status="assessed",
+            support_status="supported",
+            admissibility_status="admissible",
         ))
     return WebResult(sources=sources, summary="Tóm tắt web", available=available)
 
@@ -589,3 +592,60 @@ def test_multi_intent_plan_does_not_call_refiner_even_if_query_looks_single():
     orch._lg_graph = Graph()
     orch.run("original query")
     assert refiner.called is False
+
+
+def test_single_intent_ood_never_triggers_web():
+    from agents.Orchestrator import OrchestratorState
+    from types import SimpleNamespace
+
+    state = OrchestratorState(
+        question="vượt đèn đỏ có bị phạt tiền không",
+        understanding=SimpleNamespace(intent="tra_cuu"),
+        internal_answer=LegalAnswer(answer="Ngoài phạm vi.", evidence=[], metadata={"ood": True}),
+    )
+    assert Orchestrator._web_targets(state) == []
+
+
+def test_orchestrator_reuses_ready_internal_intent_answer_without_resolver_call():
+    from agents.Orchestrator import OrchestratorState
+
+    class ScopedResolver:
+        def __init__(self):
+            self.payloads = None
+
+        def resolve_per_intent(self, payloads):
+            self.payloads = payloads
+            return {
+                "answer": "Ý B đã đối chiếu web.",
+                "intent_results": [{
+                    "intent_id": "i2",
+                    "query": "Ý B",
+                    "answer": "Ý B đã đối chiếu web.",
+                    "conflict_report": {"intent_id": "i2", "resolution_status": "resolved", "conflicts": []},
+                    "llm_error": False,
+                }],
+                "conflict_report": {"resolution_status": "per_intent", "conflicts": []},
+                "llm_error": False,
+            }
+
+    evidence = [
+        {"node_id": "n1", "citation": "Luật A Điều 1", "text": "Nội dung A", "metadata": {"so_hieu": "1/2024/QH15", "dieu": "1"}},
+    ]
+    answer = LegalAnswer(
+        answer="Gộp", route="vector", evidence=evidence, primary_evidence=evidence,
+        metadata={"per_intent": [
+            {"intent_id": "i1", "sub_query": "Ý A", "node_ids": ["n1"], "execution": "SUCCESS", "answer": "Ý A đã tổng hợp sạch."},
+            {"intent_id": "i2", "sub_query": "Ý B", "node_ids": [], "execution": "EMPTY", "pending": "insufficient"},
+        ]},
+    )
+    resolver = ScopedResolver()
+    orch = Orchestrator(legal=StubLegal(answer), web=StubWeb(_web_result()), resolver=resolver)
+    orch._registry_dates = lambda: {}
+    state = OrchestratorState(
+        question="Ý A và Ý B", internal_answer=answer, route="vector",
+        web_results=[("i2", "Ý B", _web_result("2/2025/QH15", "2025-01-01"))],
+    )
+    orch._synthesize(state)
+    assert [p["intent_id"] for p in resolver.payloads] == ["i2"]
+    assert "Ý A đã tổng hợp sạch." in state.final_answer
+    assert "Ý B đã đối chiếu web." in state.final_answer

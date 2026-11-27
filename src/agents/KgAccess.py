@@ -141,6 +141,11 @@ class KgAccess:
                 return None
         return self._client
 
+    def _mark_if_down(self, exc: Exception) -> None:
+        name = type(exc).__name__
+        if name in {"GraphNotReady", "ServiceUnavailable", "SessionExpired"} or isinstance(exc, OSError):
+            self._client_failed = True
+
     def relations_of(
         self,
         so_hieu: str,
@@ -155,7 +160,8 @@ class KgAccess:
             return client.amendments_of(
                 so_hieu, article=article, as_of_date=as_of_date
             )
-        except Exception:
+        except Exception as exc:
+            self._mark_if_down(exc)
             return []
 
     def status_of(
@@ -179,7 +185,8 @@ class KgAccess:
             return client.provision_status(
                 so_hieu, article=article, as_of_date=as_of_date
             )
-        except Exception:
+        except Exception as exc:
+            self._mark_if_down(exc)
             return {
                 "so_hieu": so_hieu,
                 "article": article,
@@ -212,7 +219,8 @@ class KgAccess:
             return client.governing_provision(
                 so_hieu, article, as_of_date=as_of_date, clause=clause
             )
-        except Exception:
+        except Exception as exc:
+            self._mark_if_down(exc)
             return {
                 "so_hieu": so_hieu,
                 "article": article,

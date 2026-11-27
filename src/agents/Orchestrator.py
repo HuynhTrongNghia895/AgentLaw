@@ -1,18 +1,15 @@
-"""Orchestrator c?p cao: Planner/Refiner -> LegalRetrieval -> Web -> synthesis.
+"""Orchestrator cấp cao: Planner -> LegalRetrieval -> Web -> Synthesis.
 
-Graph LangGraph th?c t? ch? bi?u di?n c?c node c?p Orchestrator:
+Graph LangGraph biểu diễn các node cấp Orchestrator:
     START -> internal (Planner + Router + internal retrieval)
-                 -> web (theo intent c?n Web) -> synthesize -> END
+                 -> web (theo intent cần Web) -> synthesize -> END
                  -> synthesize -> END
-
-Fast-track/vector l? chi?n l??c b?n trong LegalRetrieval, kh?ng ph?i node
-c?a graph n?y. Web ???c quy?t ??nh theo intent khi metadata c? per_intent;
-c?u ??n gi? quy t?c t??ng th?ch c?.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -31,24 +28,28 @@ from .ConflictResolver import (
 )
 from .LegalRetrieval import LegalAnswer, LegalRetrievalAgent
 from .WebSearchAgent import WebSearchAgent
-from .QueryDecomposer import is_multi_intent
 
 try:
-    from retrieval.QueryRefiner import QueryRefiner, RefineResult
+    from retrieval.QueryRefiner import (
+        GREETING_REPLY,
+        QueryRefiner,
+        RefineResult,
+        is_greeting,
+    )
 except ImportError:
+    GREETING_REPLY = (
+        "Xin chào! Tôi có thể tra cứu pháp luật Việt Nam cho bạn. "
+        "Bạn muốn tra vấn vấn đề gì?"
+    )
     QueryRefiner = None  # type: ignore
     RefineResult = None  # type: ignore
 
+    def is_greeting(question: str) -> bool:  # type: ignore
+        return False
+
 
 def _build_allowed_documents() -> list[str]:
-    """Danh sách vb "có sẵn" kèm mô tả ngắn cho refiner (rich-choices).
-
-    Đọc registry (CSV, 22 văn bản, rẻ) -> mỗi mục dạng
-    "59/2020/QH14 (Doanh nghiệp)" — refiner dùng mô tả này để viết
-    lựa chọn ĐỌC HIỂU VỚI NGƯỜI KHÔNG RÀNH LUẬT (không chỉ số hiệu
-    trần). Trả [] nếu registry thiếu -> refiner chạy như trước (degrade
-    an toàn, không bịa, không crash).
-    """
+    """Danh sách văn bản có sẵn kèm mô tả ngắn từ registry."""
     try:
         from graph.kg.loader import load_registry
     except Exception:
@@ -96,7 +97,7 @@ class OrchestratorState:
 
 
 class Orchestrator:
-    """�iều phối Legal Agent + Web Agent + ConflictResolver."""
+    """Điều phối Legal Agent + Web Agent + ConflictResolver."""
 
     def __init__(
         self,
@@ -108,10 +109,6 @@ class Orchestrator:
         tracer: Any = None,
     ) -> None:
         self.tracer = tracer
-        # Tracer CHỈ truyền khi TỰ TẠO legal (legal=None) — legal inject
-        # (test / runner dùng stub) giữ nguyên không wrap lại (tránh
-        # double-wrap, tránh đụng stub của người gọi). Khi truyền,
-        # LegalRetrievalAgent tự wrap llm trước khi decomposer capture.
         if legal is not None:
             self.legal = legal
         else:
@@ -119,7 +116,6 @@ class Orchestrator:
         self.web = web or WebSearchAgent(llm=self.legal.llm)
         self.resolver = resolver or ConflictResolver(llm=self.legal.llm)
         self.use_web = use_web
-        # P7 X3: skill hỏi lại. None -> tự tạo (nếu import được).
         if refiner is not None:
             self.refiner = refiner
         elif QueryRefiner is not None:
@@ -133,15 +129,13 @@ class Orchestrator:
         else:
             self.refiner = None
 
-    # -- P7 X3: Refine (hỏi lại) ---------------------------------------
-
     def _refine(
         self,
         question: str,
         user_answer: str = "",
         conversation_context: str = "",
     ) -> "RefineResult | None":
-        """Chạy QueryRefiner. Trả None nếu không dùng được (degrade)."""
+        """Giữ lại để tương thích ngược nếu caller ngoài gọi trực tiếp."""
         if self.refiner is None:
             return None
         try:
@@ -151,8 +145,6 @@ class Orchestrator:
                 conversation_context=conversation_context,
             )
         except Exception:
-            # Degrade an toàn: không refine được -> vẫn cho pipeline chạy
-            # (không chặn user).
             return None
 
     @staticmethod
@@ -170,8 +162,8 @@ class Orchestrator:
         pending_list = [str(value) for value in pending_ids if str(value)]
         if len(pending_list) != len(set(pending_list)):
             return False
-        pending_ids = set(pending_list)
-        if not pending_ids:
+        pending_ids_set = set(pending_list)
+        if not pending_ids_set:
             return False
         intents = planner_state.get("intents")
         if not isinstance(intents, list):
@@ -179,10 +171,10 @@ class Orchestrator:
         matches = [
             item for item in intents
             if isinstance(item, dict)
-            and str(item.get("intent_id") or "") in pending_ids
+            and str(item.get("intent_id") or "") in pending_ids_set
             and item.get("needs_clarification") is True
         ]
-        return {str(item.get("intent_id") or "") for item in matches} == pending_ids
+        return {str(item.get("intent_id") or "") for item in matches} == pending_ids_set
 
     @staticmethod
     def _audit_query_rewrite(source: str, rewritten: str) -> dict[str, Any]:
@@ -213,29 +205,28 @@ class Orchestrator:
     def _resolve_context_document_reference(
         question: str, conversation_context: str
     ) -> tuple[str, str | None]:
-        """Resolve an explicit document demonstrative from the latest user turn.
-
-        Only a single formal document number in the most recent user message is
-        considered. Ambiguous or implicit references are left for clarification.
-        """
+        """Nối số hiệu văn bản từ hội thoại trước khi người dùng dùng đại từ ('luật đó', 'văn bản này')."""
         reference = re.compile(
-            r"\b(?:văn bản|luật|nghị định)\s+(?:đó|này)\b", re.IGNORECASE
+            r"\b(?:văn bản|luật|nghị định|thông tư)\s+(?:đó|này|trên|vừa nêu)\b",
+            re.IGNORECASE,
         )
         if not reference.search(question or "") or not conversation_context:
             return question, None
-        user_messages = re.findall(
-            r"(?m)^Người dùng:\s*(.*)$", conversation_context
-        )
-        if not user_messages:
-            return question, None
-        doc_numbers = list(dict.fromkeys(
-            match.group(1).upper() for match in RE_DOC_NUMBER.finditer(user_messages[-1])
-        ))
-        if len(doc_numbers) != 1:
-            return question, None
-        document = doc_numbers[0]
-        resolved = reference.sub(lambda match: f"văn bản {document}", question)
-        return resolved, document
+
+        user_messages = re.findall(r"(?m)^Người dùng:\s*(.*)$", conversation_context)
+        assistant_messages = re.findall(r"(?m)^Trợ lý:\s*(.*)$", conversation_context)
+        for pool in (user_messages[-1:], assistant_messages[-1:]):
+            if not pool:
+                continue
+            doc_numbers = list(dict.fromkeys(
+                match.group(1).upper()
+                for match in RE_DOC_NUMBER.finditer(pool[0])
+            ))
+            if len(doc_numbers) == 1:
+                document = doc_numbers[0]
+                resolved = reference.sub(lambda _m: f"văn bản {document}", question)
+                return resolved, document
+        return question, None
 
     @staticmethod
     def _is_scoped_provision_lookup(question: str) -> bool:
@@ -257,11 +248,7 @@ class Orchestrator:
 
     @staticmethod
     def _temporal_verification(state: "OrchestratorState") -> dict[str, Any]:
-        """Fix F: separate 'web was called' from 'claim was confirmed'.
-
-        Returns {web_called, web_status, status} so the UI only shows
-        "đã xác minh" when web actually returned a source. A time-travel
-        answer without a confirmed web source is provisional, not confirmed."""
+        """Separate 'web was called' from 'claim was confirmed'."""
         intent = getattr(state.understanding, "intent", "")
         is_temporal = intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
         if not is_temporal:
@@ -297,7 +284,7 @@ class Orchestrator:
 
     @staticmethod
     def _web_targets(state: OrchestratorState) -> list[tuple[str, str]]:
-        """Return eligible per-intent Web queries, excluding clarification/errors."""
+        """Return eligible per-intent Web queries, excluding OOD/clarification/errors."""
         internal = getattr(state, "internal_answer", None)
         metadata = _field(internal, "metadata", {}) or {}
         if _field(metadata, "execution") == "ERROR":
@@ -308,9 +295,11 @@ class Orchestrator:
             for item in per_intent:
                 if not isinstance(item, dict):
                     continue
-                if item.get("is_out_of_domain") is True or str(
-                    item.get("intent_verdict") or ""
-                ).upper() == "OOD":
+                if (
+                    item.get("is_out_of_domain") is True
+                    or str(item.get("triage") or "").upper() == "OUT_OF_DOMAIN"
+                    or str(item.get("intent_verdict") or "").upper() == "OOD"
+                ):
                     continue
                 query = str(item.get("sub_query") or "").strip()
                 if not query or item.get("pending") in ("error", "clarification"):
@@ -331,6 +320,9 @@ class Orchestrator:
             return targets
 
         intent = getattr(state.understanding, "intent", "")
+        internal_meta = _field(state.internal_answer, "metadata", {}) or {}
+        if _field(internal_meta, "ood") is True:
+            return []
         needs_current = intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
         needs_relation_source = bool(re.search(
             r"sửa đổi|bãi bỏ|thay thế|bổ sung\s+(?:khoản|điều|điểm)|"
@@ -376,16 +368,19 @@ class Orchestrator:
 
     def _run_web(self, state: OrchestratorState) -> OrchestratorState:
         targets = self._web_targets(state) or [("", state.question)]
-        results = []
-        for intent_id, query in targets:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _one(target: tuple[str, str]) -> tuple[str, str, Any]:
+            intent_id, query = target
             state.note(
                 "web: search (domain-restricted)" if not intent_id else
                 f"web: search (domain-restricted; intent={intent_id})"
             )
-            result = self.web.run(query)
-            results.append((intent_id, query, result))
+            return intent_id, query, self.web.run(query)
+
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            results = list(pool.map(_one, targets))
         state.web_results = results
-        # Keep the legacy single-result field for integrations that inspect it.
         state.web_result = results[0][2] if len(results) == 1 else None
         tracer = self.tracer
         if tracer is not None:
@@ -423,8 +418,6 @@ class Orchestrator:
         if internal is not None:
             from graph.kg.materialize import format_evidence_block
 
-            # internal_answer có thể là object HOẶC dict (LangGraph
-            # serialize state -> dict) -> đọc qua _field.
             ev_list = _field(internal, "evidence") or []
             primary_list = _field(internal, "primary_evidence") or [
                 e for e in ev_list
@@ -458,8 +451,6 @@ class Orchestrator:
                     part for part in (internal_block, "[KG status metadata]\n" + status_note)
                     if part
                 )
-            # Ngày ban hành nội bộ lấy từ REGISTRY (nguồn chuẩn, đã
-            # verified) — evidence text thường không chứa ngày.
             internal_sources = collect_sources(
                 [str(_field(e, "text", "")) for e in primary_list],
                 origin="internal",
@@ -485,6 +476,7 @@ class Orchestrator:
             (intent_id, query, source)
             for intent_id, query, result in web_result_pairs
             for source in (getattr(result, "sources", None) or [])
+            if getattr(source, "admissibility_status", "unassessed") == "admissible"
         ]
         if all_web_sources:
             state.note("web: summarize + merge")
@@ -664,10 +656,135 @@ class Orchestrator:
                     "verified_relationship": relation_proof,
                 })
 
-            merged = self.resolver.resolve_per_intent(payloads)
-            state.final_answer = merged["answer"]
-            state.conflict_report = merged["conflict_report"]
-            state.intent_results = list(merged.get("intent_results") or [])
+            # Tách riêng các intent OUT_OF_DOMAIN để không gửi nhầm sang ConflictResolver
+            ood_notes: list[str] = []
+            legal_payloads: list[dict[str, Any]] = []
+            record_by_id = {
+                str(r.get("intent_id") or ""): r
+                for r in per_intent if isinstance(r, dict)
+            }
+            for p in payloads:
+                rec = record_by_id.get(p["intent_id"], {})
+                is_ood = (
+                    rec.get("is_out_of_domain") is True
+                    or str(rec.get("triage") or "").upper() == "OUT_OF_DOMAIN"
+                    or str(rec.get("intent_verdict") or "").upper() == "OOD"
+                )
+                if is_ood:
+                    ood_notes.append(
+                        f"- Nội dung \"{p['query']}\" nằm ngoài phạm vi hỗ trợ tra cứu pháp luật doanh nghiệp và thuế Việt Nam."
+                    )
+                else:
+                    legal_payloads.append(p)
+
+            llm_err = False
+            if legal_payloads:
+                def _needs_resolver(payload: dict[str, Any]) -> bool:
+                    if payload.get("web_sources"):
+                        return True
+                    q_txt = str(payload.get("query") or "")
+                    if understand(q_txt).intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL) or re.search(
+                        r"sửa đổi|bãi bỏ|thay thế|bổ sung\s+(?:khoản|điều|điểm)|"
+                        r"văn bản hướng dẫn|hướng dẫn thi hành|hiệu lực|còn hiệu lực|hết hiệu lực|tại thời điểm|hiện hành",
+                        q_txt, re.IGNORECASE,
+                    ):
+                        return True
+                    rec = record_by_id.get(payload["intent_id"], {})
+                    existing_ans = str(rec.get("answer") or "").strip()
+                    return (
+                        str(payload.get("status") or "").upper() != "READY"
+                        or not existing_ans
+                        or "Căn cứ đã truy xuất:" in existing_ans
+                    )
+
+                resolver_payloads = [p for p in legal_payloads if _needs_resolver(p)]
+                reused_results_by_id: dict[str, dict[str, Any]] = {}
+                for p in legal_payloads:
+                    if p not in resolver_payloads:
+                        rec = record_by_id.get(p["intent_id"], {})
+                        reused_results_by_id[p["intent_id"]] = {
+                            "intent_id": p["intent_id"],
+                            "query": p["query"],
+                            "answer": str(rec.get("answer") or "").strip(),
+                            "conflict_report": {
+                                "intent_id": p["intent_id"],
+                                "resolution_status": "internal_only",
+                                "preferred_origin": "internal",
+                                "conflicts": [],
+                                "notes": ["Dùng trực tiếp kết quả tổng hợp nội bộ (không cần gọi lại LLM)."],
+                            },
+                            "llm_error": False,
+                        }
+
+                resolved_by_id: dict[str, dict[str, Any]] = {}
+                if resolver_payloads:
+                    merged = self.resolver.resolve_per_intent(resolver_payloads)
+                    llm_err = bool(merged.get("llm_error", False))
+                    for item in merged.get("intent_results") or []:
+                        if isinstance(item, dict) and item.get("intent_id"):
+                            resolved_by_id[str(item["intent_id"])] = item
+                    if not resolved_by_id and len(resolver_payloads) == len(legal_payloads):
+                        # Trường hợp stub resolver trong unit test chỉ trả {answer, conflict_report}
+                        base_answer = str(merged.get("answer") or "").strip()
+                        state.final_answer = (
+                            f"{base_answer}\n\n" + "\n".join(ood_notes)
+                            if (base_answer and ood_notes)
+                            else (base_answer or "\n".join(ood_notes))
+                        ).strip()
+                        state.conflict_report = merged.get("conflict_report")
+                        state.intent_results = list(merged.get("intent_results") or [])
+                        claim_review = getattr(self.legal, "_claim_evidence_review", None)
+                        if callable(claim_review):
+                            state.claim_evidence_review = {
+                                "status": "automatic_provision_linkage",
+                                "claims": claim_review(state.final_answer, primary_list),
+                            }
+                        return state
+
+                ordered_results = [
+                    resolved_by_id.get(p["intent_id"]) or reused_results_by_id.get(p["intent_id"])
+                    for p in legal_payloads
+                ]
+                ordered_results = [r for r in ordered_results if r is not None]
+                if len(ordered_results) == 1:
+                    base_answer = str(ordered_results[0].get("answer") or "").strip()
+                else:
+                    base_answer = "\n\n".join(
+                        f"Ý {idx}. {r['query']}\n{r['answer']}"
+                        for idx, r in enumerate(ordered_results, start=1)
+                    ).strip()
+
+                internal_answer = str(_field(internal, "answer", "") or "").strip()
+                if (
+                    "Không giải quyết được các nguồn bằng LLM" in base_answer
+                    and internal_answer
+                    and "Căn cứ đã truy xuất:" not in internal_answer
+                ):
+                    base_answer = internal_answer
+                if ood_notes:
+                    ood_block = "\n".join(ood_notes)
+                    state.final_answer = (
+                        f"{base_answer}\n\n{ood_block}".strip()
+                        if base_answer else ood_block
+                    )
+                else:
+                    state.final_answer = base_answer
+                state.conflict_report = {
+                    "resolution_status": "per_intent",
+                    "preferred_origin": None,
+                    "conflicts": [
+                        c
+                        for r in ordered_results
+                        for c in (r.get("conflict_report") or {}).get("conflicts", [])
+                    ],
+                    "intents": [r.get("conflict_report") or {} for r in ordered_results],
+                }
+                state.intent_results = ordered_results
+            else:
+                state.final_answer = "\n".join(ood_notes)
+                state.conflict_report = None
+                state.intent_results = []
+
             claim_review = getattr(self.legal, "_claim_evidence_review", None)
             if callable(claim_review):
                 state.claim_evidence_review = {
@@ -679,21 +796,19 @@ class Orchestrator:
                 self.tracer.emit(
                     "synthesis", OK if state.final_answer else EMPTY,
                     reason="ConflictResolver xử lý riêng theo intent",
-                    data={"intent_count": len(payloads),
-                          "intent_ids": [x["intent_id"] for x in payloads],
-                          "llm_error": merged.get("llm_error", False)},
+                    data={"intent_count": len(legal_payloads),
+                          "intent_ids": [x["intent_id"] for x in legal_payloads],
+                          "llm_error": llm_err},
                 )
             return state
 
         if not web_block:
-            # Chỉ có nội bộ -> trả thẳng câu trả lời của Legal Agent
-            # (không gọi LLM lần 2 -> tiết kiệm token, tránh lệch).
             if legal_status_query:
                 internal_answer = str(_field(internal, "answer", "") or "").strip()
                 limitation = (
-                    "Ch\u01b0a x\u00e1c minh \u0111\u01b0\u1ee3c hi\u1ec7u l\u1ef1c: n\u1ed9i dung tr\u00ean l\u00e0 c\u0103n c\u1ee9 n\u1ed9i b\u1ed9 "
-                    "\u0111\u00e3 truy xu\u1ea5t; ch\u01b0a \u0111\u1ed1i chi\u1ebfu hi\u1ec7u l\u1ef1c "
-                    "v\u1edbi ngu\u1ed3n ch\u00ednh th\u1ee9c tr\u00ean Web (T2)."
+                    "Chưa xác minh được hiệu lực: nội dung trên là căn cứ nội bộ "
+                    "đã truy xuất; chưa đối chiếu hiệu lực "
+                    "với nguồn chính thức trên Web (T2)."
                 )
                 state.final_answer = (
                     f"{internal_answer}\n\n{limitation}" if internal_answer else limitation
@@ -761,16 +876,15 @@ class Orchestrator:
         planner_state: dict[str, Any] | None = None,
         query_time: str = "",
     ) -> dict[str, Any]:
-        """Trả lời 1 câu hỏi (đi qua đồ thị LangGraph nếu có).
-
-        `user_answer` = câu user đã chọn/trả lời ở lượt hỏi lại trước
-        (P7 X3). Rỗng -> lượt đầu.
-        `conversation_context` = lược sử hội thoại các lượt trước (agent
-        STATELESS: không tự nhớ, người gọi truyền lại). Rỗng -> hành vi
-        1 lượt y hệt trước đây (65 câu / CLI không đổi).
-        """
+        """Trả lời 1 câu hỏi (đi qua đồ thị LangGraph nếu có)."""
+        runtime = None
+        started = time.perf_counter()
+        try:
+            from .tracing import current_runtime_trace
+            runtime = current_runtime_trace()
+        except Exception:
+            pass
         question = (question or "").strip()
-        original_user_question = question
         query_rewrite: dict[str, Any] | None = None
         if not question:
             return {
@@ -780,28 +894,32 @@ class Orchestrator:
                 "trace": [],
             }
 
-        # P7 X3: refine (greeting / chuẩn hóa / hỏi lại) TRƯỚC khi
-        # vào pipeline. Câu mơ hồ -> dừng, hỏi lại kèm lựa chọn.
-        # conversation_context: cho LLM thấy các lượt trước -> không
-        # hỏi lại thông tin user đã cung cấp.
         resume_planner = self._valid_planner_resume(planner_state, user_answer)
         contextual_reference_resolved = False
+
         if resume_planner:
-            # A structured Planner clarification has a fixed target intent.
-            # Do not let the general refiner reinterpret or reassign its answer.
             question = str(planner_state.get("original_question") or question)
-            refined = None
         else:
             planner_state = None
+            # Chỉ dùng QueryRefiner rule cho lời chào & nối ngữ cảnh đại từ từ hội thoại trước
+            if not user_answer and is_greeting(question):
+                return {
+                    "answer": GREETING_REPLY,
+                    "follow_up": "Bạn muốn tra cứu vấn đề pháp lý nào?",
+                    "route": "refine",
+                    "evidence": [],
+                    "conflict_report": {},
+                    "web_available": None,
+                    "choices": [],
+                    "trace": ["refine: greeting (rule)"],
+                }
+
             resolved_question, resolved_document = self._resolve_context_document_reference(
                 question, conversation_context
             )
-            if resolved_document and self._is_scoped_provision_lookup(resolved_question):
+            if resolved_document:
                 question = resolved_question
                 contextual_reference_resolved = True
-            # Context is resolved before the multi-intent heuristic, so a
-            # follow-up containing conjunctions cannot reopen an answered slot.
-            refined = None
 
         planner_plan = None
         if not resume_planner:
@@ -809,149 +927,75 @@ class Orchestrator:
             if callable(planner_fn):
                 planner_plan = planner_fn(question)
                 intents = planner_plan.get("intents", []) if isinstance(planner_plan, dict) else []
-                refined_records: list[tuple[str, str, Any, dict[str, Any]]] = []
-                # Refine only after decomposition, one intent at a time. Questions
-                # remain attached to their intent and are combined by LegalRetrieval.
-                for intent_item in (
-                    intents if len(intents) == 1 and not contextual_reference_resolved else []
-                ):
-                    # Planner clarification already belongs to this intent and
-                    # includes its missing-information decision. Do not let the
-                    # general Refiner replace it with a narrower or unrelated ask.
-                    if intent_item.get("needs_clarification"):
-                        continue
-                    sub_query = str(intent_item.get("sub_query") or "").strip()
-                    if not sub_query:
-                        continue
-                    refined_item = self._refine(
-                        sub_query, user_answer="", conversation_context=conversation_context,
-                    )
-                    if refined_item is None:
-                        continue
-                    rewritten_item = refined_item.question or sub_query
-                    audit_item = self._audit_query_rewrite(sub_query, rewritten_item)
-                    refined_records.append((sub_query, rewritten_item, refined_item, audit_item))
-                    if audit_item["status"] == "REJECTED":
-                        intent_item["needs_clarification"] = True
-                        intent_item["clarification"] = (
-                            "Câu hỏi sau chuẩn hóa làm mất hoặc tự thêm thông tin định danh. "
-                            "Vui lòng xác nhận lại văn bản/điều khoản cho ý này."
-                        )
-                    elif refined_item.needs_clarification:
-                        intent_item["needs_clarification"] = True
-                        intent_item["clarification"] = refined_item.follow_up or (
-                            f"Bạn có thể làm rõ ý này: {sub_query}?"
-                        )
-                    else:
-                        intent_item["sub_query"] = rewritten_item
-                        intent_item["rewritten_sub_query"] = rewritten_item
-                        intent_item["rewrite_audit"] = audit_item
-                if len(intents) == 1 and refined_records:
-                    source_q, rewritten_q, refined_item, audit_item = refined_records[0]
-                    query_rewrite = {
-                        "original_question": original_user_question,
-                        "question_sent_to_refiner": source_q,
-                        "user_answer": "",
-                        "rewritten_question": rewritten_q,
-                        "clarifying_question": refined_item.follow_up,
-                        "source": refined_item.source,
-                        **audit_item,
-                    }
-                    if audit_item["status"] == "REJECTED":
-                        return {
-                            "answer": "Câu truy vấn chuẩn hóa làm mất hoặc tự thêm thông tin định danh; chưa thực hiện tra cứu.",
-                            "follow_up": "Vui lòng xác nhận lại văn bản, điều/khoản hoặc nội dung cần hỏi.",
-                            "route": "refine", "evidence": [],
-                            "query_rewrite": query_rewrite,
-                            "trace": ["query_rewrite_rejected"],
-                        }
-                    if not refined_item.needs_clarification:
-                        question = rewritten_q
-                if not contextual_reference_resolved and not is_multi_intent(question):
-                    pending = next((i for i in intents if i.get("needs_clarification")), None)
-                    if pending:
-                        planner_state = {
-                            "original_question": question,
-                            "intents": intents,
-                            "pending_intent_id": str(pending.get("intent_id") or "intent-1"),
-                            "pending_intent_ids": [str(pending.get("intent_id") or "intent-1")],
-                        }
-                        return {
-                            "answer": str(pending.get("clarification") or "Cần làm rõ câu hỏi."),
-                            "follow_up": str(pending.get("clarification") or ""),
-                            "route": "ask", "evidence": [], "planner_state": planner_state,
-                            "trace": ["planner", "clarification"],
-                        }
-            else:
-                # Backward-compatible path for injected LegalRetrieval adapters
-                # that predate the planning API.
-                if not contextual_reference_resolved and not is_multi_intent(question):
-                    refined = self._refine(
-                        question, user_answer=user_answer,
-                        conversation_context=conversation_context,
-                    )
-        if refined is not None:
-            rewritten_question = refined.question or question
-            rewrite_validation = self._audit_query_rewrite(
-                "\n".join(x for x in (question, user_answer) if x),
-                rewritten_question,
-            )
-            query_rewrite = {
-                "original_question": original_user_question,
-                "question_sent_to_refiner": question,
-                "user_answer": user_answer,
-                "rewritten_question": rewritten_question,
-                "clarifying_question": refined.follow_up,
-                "source": refined.source,
-                **rewrite_validation,
-            }
-            if self.tracer is not None:
-                from .tracing import FAILED, OK
-                self.tracer.emit(
-                    "query_rewrite",
-                    OK if rewrite_validation["status"] == "ANCHORS_VALIDATED" else FAILED,
-                    reason=f"refiner={refined.source}; {rewrite_validation['status']}",
-                    data=query_rewrite,
+
+                # Bất kỳ câu nào (1 ý hay nhiều ý) còn ý cần làm rõ -> dừng sớm trả Wizard ngay ở lượt 1
+                pending_clarify = [
+                    it for it in intents
+                    if isinstance(it, dict)
+                    and it.get("needs_clarification")
+                    and not it.get("is_out_of_domain")
+                    and str(it.get("triage") or "").upper() != "OUT_OF_DOMAIN"
+                ]
+                active_intents = [it for it in intents if isinstance(it, dict)]
+                all_planner_ood = bool(active_intents) and all(
+                    it.get("is_out_of_domain") is True
+                    or str(it.get("triage") or "").upper() == "OUT_OF_DOMAIN"
+                    for it in active_intents
                 )
-            if rewrite_validation["status"] == "REJECTED":
-                return {
-                    "answer": "Câu truy vấn chuẩn hóa làm mất hoặc tự thêm thông tin định danh; chưa thực hiện tra cứu.",
-                    "follow_up": "Vui lòng xác nhận lại văn bản, điều/khoản hoặc mốc thời gian cần hỏi.",
-                    "route": "refine",
-                    "evidence": [],
-                    "query_rewrite": query_rewrite,
-                    "trace": ["query_rewrite_rejected"],
-                }
-        if refined is not None and refined.needs_clarification:
-            return {
-                "answer": refined.answer,
-                "follow_up": refined.follow_up,
-                "route": "refine",
-                "evidence": [],
-                "conflict_report": {},
-                "web_available": None,
-                "choices": refined.choices,
-                "query_rewrite": query_rewrite,
-                "trace": [
-                    f"refine: {refined.kind} ({refined.source})"
-                    + (" [ctx]" if conversation_context else "")
-                ],
-            }
-        if refined is not None and refined.question:
-            question = refined.question
+                if all_planner_ood and not pending_clarify:
+                    return {
+                        "answer": "Câu hỏi này nằm ngoài phạm vi hỗ trợ tra cứu pháp luật doanh nghiệp và thuế của hệ thống hiện tại.",
+                        "follow_up": "",
+                        "route": "ood",
+                        "evidence": [],
+                        "per_intent": active_intents,
+                        "execution_status": "SKIPPED",
+                        "web_available": None,
+                        "trace": ["planner", "ood: request blocked before retrieval and web"],
+                    }
+                if not contextual_reference_resolved and pending_clarify:
+                    first_pending = pending_clarify[0]
+                    opts = list(
+                        first_pending.get("clarification_options")
+                        or first_pending.get("options")
+                        or []
+                    )
+                    planner_state = {
+                        "original_question": question,
+                        "intents": intents,
+                        "pending_intent_id": str(first_pending.get("intent_id") or "intent-1"),
+                        "pending_intent_ids": [
+                            str(it.get("intent_id") or f"intent-{idx}")
+                            for idx, it in enumerate(pending_clarify, start=1)
+                        ],
+                        "clarification_options": opts,
+                    }
+                    clarify_text = (
+                        str(first_pending.get("clarification") or "Cần làm rõ câu hỏi.")
+                        if len(pending_clarify) == 1
+                        else "Cần làm rõ một hoặc nhiều ý trước khi tra cứu."
+                    )
+                    return {
+                        "answer": clarify_text,
+                        "follow_up": clarify_text,
+                        "route": "ask",
+                        "evidence": [],
+                        "planner_state": planner_state,
+                        "trace": ["planner", "clarification"],
+                    }
 
         state = OrchestratorState(
-            question=question, planner_state=planner_state,
-            planner_plan=planner_plan, user_answer=user_answer,
+            question=question,
+            planner_state=planner_state,
+            planner_plan=planner_plan,
+            user_answer=user_answer,
             query_time=query_time,
         )
         if contextual_reference_resolved:
-            state.note("context document reference resolved from latest user answer")
+            state.note("context document reference resolved from conversation history")
 
         if self._graph is not None:
             raw = self._graph.invoke(state)
-            # LangGraph trả về dict; chuẩn hoá về object để code phía
-            # dưới không phải phân biệt 2 kiểu.
             if isinstance(raw, dict):
                 state = OrchestratorState(**raw)
             else:
@@ -974,6 +1018,8 @@ class Orchestrator:
                 verdict = verdicts_by_id.get(str(item.get("intent_id") or ""))
                 if verdict:
                     item["intent_verdict"] = str(verdict).upper()
+        if runtime is not None:
+            runtime.event("orchestrator", status="ok", duration_ms=int((time.perf_counter() - started) * 1000))
         return {
             "answer": state.final_answer,
             "follow_up": state.follow_up,
@@ -1060,7 +1106,7 @@ class Orchestrator:
         return "synthesize"
 
     def _emit_web_decision(self, state: OrchestratorState) -> None:
-        """Trace: web được gọi hay skip + LÍ DO (yêu cầu #4 trace)."""
+        """Trace: web được gọi hay skip + LÍ DO."""
         tracer = self.tracer
         if tracer is None:
             return

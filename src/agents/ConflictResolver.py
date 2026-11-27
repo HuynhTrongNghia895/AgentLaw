@@ -229,9 +229,7 @@ class ConflictResolver:
 
     def resolve_per_intent(self, intents: list[dict[str, Any]]) -> dict[str, Any]:
         """Resolve each intent against only its own internal/Web evidence."""
-        results: list[dict[str, Any]] = []
-        for index, item in enumerate(intents, start=1):
-            intent_id = str(item.get("intent_id") or f"intent-{index}")
+        def _resolve_one(item: dict[str, Any]) -> dict[str, Any]:
             query = str(item.get("query") or "").strip()
             status = str(item.get("status") or "ready").upper()
             if status in ("ERROR", "CLARIFY"):
@@ -239,7 +237,7 @@ class ConflictResolver:
                     "Không thể xử lý ý này do lỗi truy xuất." if status == "ERROR"
                     else "Cần làm rõ ý này trước khi tra cứu."
                 ))
-                result = {
+                return {
                     "answer": answer,
                     "conflict_report": {
                         "resolution_status": "not_attempted",
@@ -249,16 +247,30 @@ class ConflictResolver:
                     },
                     "llm_error": False,
                 }
-            else:
-                result = self.resolve(
-                    question=query,
-                    internal_block=str(item.get("internal_block") or ""),
-                    web_block=str(item.get("web_block") or ""),
-                    internal_sources=list(item.get("internal_sources") or []),
-                    web_sources=list(item.get("web_sources") or []),
-                    verified_resolution=item.get("verified_resolution"),
-                    verified_relationship=item.get("verified_relationship"),
-                )
+            return self.resolve(
+                question=query,
+                internal_block=str(item.get("internal_block") or ""),
+                web_block=str(item.get("web_block") or ""),
+                internal_sources=list(item.get("internal_sources") or []),
+                web_sources=list(item.get("web_sources") or []),
+                verified_resolution=item.get("verified_resolution"),
+                verified_relationship=item.get("verified_relationship"),
+            )
+
+        need_resolve_count = sum(
+            1 for item in intents if str(item.get("status") or "ready").upper() not in ("ERROR", "CLARIFY")
+        )
+        if need_resolve_count >= 2 and self.llm is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(4, len(intents))) as pool:
+                raw_results = list(pool.map(_resolve_one, intents))
+        else:
+            raw_results = [_resolve_one(item) for item in intents]
+
+        results: list[dict[str, Any]] = []
+        for index, (item, result) in enumerate(zip(intents, raw_results), start=1):
+            intent_id = str(item.get("intent_id") or f"intent-{index}")
+            query = str(item.get("query") or "").strip()
             report = dict(result.get("conflict_report") or {})
             report["intent_id"] = intent_id
             internal_sources = list(item.get("internal_sources") or [])
@@ -528,23 +540,30 @@ class ConflictResolver:
             }
 
         prompt = build_conflict_prompt(
-            question, internal_block, web_block, conflict_note
+            question, internal_block[:4500], web_block[:2500], conflict_note
         )
         try:
             _sp = getattr(self.llm, "set_purpose", None)
             if _sp:
                 _sp("conflict_resolution")
             answer = self.llm.complete(prompt)
-        except Exception as exc:
-            return {
-                "answer": (
-                    "Không giải quyết được các nguồn bằng LLM. "
-                    "Chưa đưa ra kết luận pháp lý; bằng chứng cần được đối chiếu: "
-                    f"{internal_block[:1000]} {web_block[:1000]}"
-                ),
-                "conflict_report": report.to_dict(),
-                "llm_error": True,
-            }
+        except Exception:
+            # Retry once with compact context before giving up
+            try:
+                compact_prompt = build_conflict_prompt(
+                    question, internal_block[:2000], web_block[:1000], conflict_note
+                )
+                answer = self.llm.complete(compact_prompt)
+            except Exception:
+                return {
+                    "answer": (
+                        "Không giải quyết được các nguồn bằng LLM. "
+                        "Chưa đưa ra kết luận pháp lý; bằng chứng cần được đối chiếu: "
+                        f"{internal_block[:1000]} {web_block[:1000]}"
+                    ),
+                    "conflict_report": report.to_dict(),
+                    "llm_error": True,
+                }
 
         supported_documents = {s.so_hieu for s in (internal_sources or []) + (web_sources or []) if s.so_hieu}
         cited_documents = set(extract_so_hieu(answer))

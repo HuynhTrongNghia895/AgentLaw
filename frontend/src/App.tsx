@@ -19,7 +19,11 @@ function stripCitationDump(content: string, hasEvidences: boolean): string {
 }
 
 function preprocessMarkdown(content: string): string {
-  return content.replace(/^(Ý\s+\d+\.)/gm, '**$1**')
+  return content
+    .replace(/([^\n])\s+(Ý\s+\d+\.)/g, '$1\n\n$2')
+    .replace(/([^\n])\s+(Căn cứ pháp lý\s*[:：]|Lưu ý\s*[:：])/g, '$1\n\n$2')
+    .replace(/^(Ý\s+\d+\.)/gm, '**$1**')
+    .replace(/^(Căn cứ pháp lý\s*[:：]|Lưu ý\s*[:：])/gm, '**$1**')
 }
 
 function extractEffectiveDateFromExcerpt(excerpt: string): { cleanExcerpt: string; effectiveDateBadge: string | null } {
@@ -32,9 +36,13 @@ function extractEffectiveDateFromExcerpt(excerpt: string): { cleanExcerpt: strin
 }
 
 function cleanContextCitation(raw: string): string {
-  let clean = raw.replace(/^-\s*(AMENDS|GUIDES|MODIFIES|SUPPLEMENTS)\s*:\s*/i, '').trim()
+  let clean = raw
+    .replace(/^-(?:\s*)(AMENDS|MODIFIES|SUPPLEMENTS)\s*:\s*/i, 'Sửa đổi, bổ sung: ')
+    .replace(/^-(?:\s*)GUIDES\s*:\s*/i, 'Hướng dẫn thi hành: ')
+    .replace(/^-(?:\s*)(REPLACES|REPEALS)\s*:\s*/i, 'Thay thế / Bãi bỏ: ')
+    .trim()
   const half = Math.ceil(clean.length / 2)
-  if (clean.slice(0, half).trim() === clean.slice(half).trim()) {
+  if (clean.length > 4 && clean.slice(0, half).trim() === clean.slice(half).trim()) {
     clean = clean.slice(0, half).trim()
   }
   return clean
@@ -307,17 +315,6 @@ function ClarificationWizard({
   const [placeholders, setPlaceholders] = useState<Record<string, string>>({})
   const customInputRef = useRef<HTMLTextAreaElement>(null)
 
-  const clarifyKey = `${message.id}::${clarification.questions.map((q) => q.id).join(',')}`
-  const prevKeyRef = useRef(clarifyKey)
-  if (prevKeyRef.current !== clarifyKey) {
-    prevKeyRef.current = clarifyKey
-    setIndex(0)
-    setSelectedOptionIds({})
-    setAnswers({})
-    setCustomTexts({})
-    setPlaceholders({})
-  }
-
   const totalQ = clarification.questions.length
   const question = clarification.questions[index]
   if (!question) return null
@@ -497,7 +494,7 @@ function CitationDrawerContent({
           <span className="status-context">⚖ Quan hệ pháp lý</span>
         ) : (
           <span className={citation.effectiveStatus === 'confirmed' ? 'status-confirmed' : 'status-provisional'}>
-            ● Còn hiệu lực
+            ● {citation.effectiveStatus === 'confirmed' ? 'Còn hiệu lực' : 'Cần đối chiếu hiệu lực'}
           </span>
         )}
         {effectiveDateBadge && (
@@ -528,13 +525,15 @@ function CitationDrawerContent({
         </div>
       )}
 
-      <button
-        type="button"
-        className="copy-citation"
-        onClick={() => onCopy(cleanExcerpt || citation.excerpt || '')}
-      >
-        {copiedCitation ? <span className="copy-feedback">✓ Đã sao chép</span> : <><Copy size={14} /> Chép trích dẫn</>}
-      </button>
+      {(hasExcerpt || citation.documentName) && (
+        <button
+          type="button"
+          className="copy-citation"
+          onClick={() => onCopy(cleanExcerpt || citation.documentName || '')}
+        >
+          {copiedCitation ? <span className="copy-feedback">✓ Đã sao chép</span> : <><Copy size={14} /> Chép trích dẫn</>}
+        </button>
+      )}
 
       {hasRelations && (
         <div className="legal-relations">
@@ -657,15 +656,21 @@ function App() {
       content: text,
       createdAt: Date.now(),
     }
+    const clearedMessages = session.messages.map((m) =>
+      m.clarification?.status === 'pending'
+        ? { ...m, clarification: { ...m.clarification, status: 'completed' as const } }
+        : m,
+    )
     const nextSession: ChatSession = {
       ...session,
+      plannerState: null,
       title:
         session.messages.length === 0
           ? text.length > 38
             ? `${text.slice(0, 38)}…`
             : text
           : session.title,
-      messages: [...session.messages, userMessage],
+      messages: [...clearedMessages, userMessage],
       updatedAt: Date.now(),
     }
     await persist(nextSession)
@@ -741,8 +746,14 @@ function App() {
   ) => {
     if (!activeSession) return
     const targetSessionId = activeSession.id
-    const lastUserMsg = [...activeSession.messages].reverse().find((m) => m.role === 'user')
-    const originalQuestion = lastUserMsg?.content ?? ''
+    const msgIdx = activeSession.messages.findIndex((m) => m.id === message.id)
+    const precedingUserMsg = (
+      msgIdx > 0 ? activeSession.messages.slice(0, msgIdx) : activeSession.messages
+    )
+      .slice()
+      .reverse()
+      .find((m) => m.role === 'user')
+    const originalQuestion = precedingUserMsg?.content ?? ''
     const fingerprint = `${targetSessionId}|${requestFingerprint(
       originalQuestion,
       userAnswerPayload,
@@ -755,6 +766,9 @@ function App() {
     const completedMsg: ChatMessage = {
       ...message,
       content: `### Đã xác nhận làm rõ\n${summaryItems.map((s) => `- **${s}**`).join('\n')}\n\n*Đang gửi phản hồi làm rõ đến AgentLaw...*`,
+      evidences: undefined,
+      citations: undefined,
+      webContext: undefined,
       clarification: {
         ...message.clarification!,
         status: 'completed' as const,
@@ -872,13 +886,18 @@ function App() {
 
   const openEvidence = (evidence: Evidence) => {
     const isCtx = evidence.type === 'context'
+    const cleanedExcerpt = evidence.excerpt
+      ? isCtx
+        ? cleanContextCitation(evidence.excerpt)
+        : evidence.excerpt
+      : null
     const citation = mockCitations.find((item) => item.id === evidence.id) ?? {
       id: evidence.id,
       title: evidence.title,
-      documentName: cleanContextCitation(evidence.citation),
+      documentName: isCtx ? cleanContextCitation(evidence.citation) : evidence.citation,
       sourceLabel: evidence.source === 'vbpl' ? 'CSDL VBPL' : 'Kho nội bộ',
       effectiveStatus: evidence.effectiveStatus ?? 'unknown',
-      excerpt: evidence.excerpt ?? evidence.citation,
+      excerpt: cleanedExcerpt,
       highlightedExcerpt: evidence.title,
       sourceUrl: evidence.sourceUrl,
       relations: evidence.relations,
@@ -988,6 +1007,7 @@ function App() {
 
                         {message.clarification && message.clarification.status === 'pending' && (
                           <ClarificationWizard
+                            key={`${message.id}::${message.clarification.questions.map((q) => q.id).join(',')}`}
                             message={message}
                             onConfirm={(msg, payload, summary) => void confirmClarification(msg, payload, summary)}
                             onSkip={skipClarification}
@@ -1009,7 +1029,10 @@ function App() {
                               </span>
                             </div>
                             <div className="web-context-list">
-                              {message.webContext.map((item) => (
+                              {message.webContext
+                                .filter((item) => item.extractedPoints.length > 0 || item.title)
+                                .slice(0, 3)
+                                .map((item) => (
                                 <div className="web-context-card" key={item.id}>
                                   <div className="web-context-card-top">
                                     <span className="web-domain-badge">{item.sourceDomain}</span>
@@ -1074,7 +1097,9 @@ function App() {
                                 <div className="evidence-heading context-heading">BỐI CẢNH SỬA ĐỔI / HƯỚNG DẪN (LEGAL CONTEXT)</div>
                                 <div className="evidence-pills">
                                   {contextEvidences.map((evidence) => {
+                                    const cleanTitle = cleanContextCitation(evidence.title)
                                     const cleanCit = cleanContextCitation(evidence.citation)
+                                    const showCit = cleanCit && cleanCit !== cleanTitle && !cleanTitle.includes(cleanCit)
                                     const isSelected = selectedCitation?.id === evidence.id
                                     return (
                                       <button
@@ -1082,10 +1107,10 @@ function App() {
                                         type="button"
                                         key={evidence.id}
                                         onClick={() => openEvidence(evidence)}
-                                        title={evidence.citation}
+                                        title={cleanCit || cleanTitle}
                                       >
-                                        <strong>{evidence.title}</strong>
-                                        <span>{cleanCit}</span>
+                                        <strong>{cleanTitle}</strong>
+                                        {showCit && <span>{cleanCit}</span>}
                                       </button>
                                     )
                                   })}

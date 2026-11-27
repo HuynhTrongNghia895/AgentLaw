@@ -48,6 +48,20 @@ RE_DOC_SHORT = re.compile(
     r"\b(?<!/)(\d{1,3})/(\d{4})\b",
 )
 
+# Dạng "Nghị định 168", "Nghị định số 168", "Luật 59" (không kèm /năm)
+RE_DOC_TYPE_NUMBER = re.compile(
+    r"\b(nghị\s+định|luật|thông\s+tư|nghị\s+quyết|quyết\s+định)\s+(?:số\s+)?(\d{1,4})\b(?!\s*/)",
+    re.IGNORECASE,
+)
+
+_DOC_TYPE_SUFFIXES: dict[str, tuple[str, ...]] = {
+    "nghị định": ("NĐ-CP", "ND-CP", "NĐ", "ND"),
+    "luật": ("QH",),
+    "thông tư": ("TT",),
+    "nghị quyết": ("NQ", "QH", "UBTVQH"),
+    "quyết định": ("QĐ", "QD"),
+}
+
 # "Điều 100", "điều 5 khoản 3 điểm c" (nhiều biến thể)
 RE_ARTICLE = re.compile(r"\bđiều\s*(\d+[a-z]?)\b", re.IGNORECASE)
 RE_CLAUSE = re.compile(r"\bkhoản\s*(\d+[a-z]?)\b", re.IGNORECASE)
@@ -159,11 +173,78 @@ def parse_temporal_constraint(query: str) -> dict[str, object] | None:
     return None
 
 
+def resolve_doc_candidates_from_registry(
+    query: str, registry_keys: list[str] | tuple[str, ...] | set[str] | None = None
+) -> tuple[list[str], list[str]]:
+    """Tra cặp (loại văn bản, số) như 'Nghị định (số) 168' trên registry.
+
+    Trả về `(unique_resolved, ambiguous_candidates)`.
+    Chỉ khi khớp DUY NHẤT 1 văn bản trong registry mới gán vào `unique_resolved`;
+    nếu có nhiều văn bản cùng số khác năm thì trả về trong `ambiguous_candidates`.
+    """
+    keys = (
+        list(registry_keys)
+        if registry_keys is not None
+        else list(_load_registry_prefixes().values())
+    )
+    if not keys or not query:
+        return [], []
+
+    unique_resolved: list[str] = []
+    ambiguous: list[str] = []
+    for doc_type, num in RE_DOC_TYPE_NUMBER.findall(query):
+        dtype = re.sub(r"\s+", " ", doc_type.lower()).strip()
+        suffixes = _DOC_TYPE_SUFFIXES.get(dtype, ())
+        num_norm = num.lstrip("0") or num
+        matches: list[str] = []
+        for so_hieu in keys:
+            parts = str(so_hieu).split("/")
+            if len(parts) < 2:
+                continue
+            lead_norm = parts[0].strip().lstrip("0") or parts[0].strip()
+            if lead_norm != num_norm:
+                continue
+            tail = parts[2].upper() if len(parts) >= 3 else ""
+            if suffixes and tail and not any(tail.startswith(s) for s in suffixes):
+                continue
+            if so_hieu not in matches:
+                matches.append(str(so_hieu))
+        if len(matches) == 1:
+            if matches[0] not in unique_resolved:
+                unique_resolved.append(matches[0])
+        elif len(matches) > 1:
+            for m in matches:
+                if m not in ambiguous:
+                    ambiguous.append(m)
+    return unique_resolved, ambiguous
+
+
+def resolve_explicit_doc_numbers(query: str) -> tuple[list[str], list[str]]:
+    """Trả `(resolved_docs, ambiguous_docs)` chỉ từ định danh văn bản tường minh.
+
+    Không suy đoán từ alias chủ đề ('thuế GTGT' -> 48/2024). Dùng cho planner
+    fast-path để phân biệt văn bản nêu rõ với câu chỉ nhắc lĩnh vực.
+    """
+    found = [m.group(1).upper() for m in RE_DOC_NUMBER.finditer(query or "")]
+    registry = _load_registry_prefixes()
+    short_out: list[str] = []
+    for num, year in RE_DOC_SHORT.findall(query or ""):
+        match = registry.get(f"{num}/{year}")
+        if match and match not in short_out:
+            short_out.append(match)
+    type_num_out, ambiguous = resolve_doc_candidates_from_registry(
+        query or "", list(registry.values())
+    )
+    resolved = list(dict.fromkeys(found + short_out + type_num_out))
+    return resolved, ambiguous
+
+
 def resolve_doc_numbers(query: str) -> list[str]:
     """Số hiệu vb trong câu hỏi, đã chuẩn hoá về dạng registry.
 
     "168/2025/NĐ-CP" -> ["168/2025/NĐ-CP"]
     "NĐ 168/2025"    -> ["168/2025/NĐ-CP"]   (tra registry)
+    "Nghị định 168"  -> ["168/2025/NĐ-CP"]   (tra registry theo loại+số)
     "Luật 59/2020"   -> ["59/2020/QH14"]      (tra registry)
     "Luật Doanh nghiệp 2020" -> ["59/2020/QH14"] (bản alias tên->số hiệu)
 
@@ -182,12 +263,14 @@ def resolve_doc_numbers(query: str) -> list[str]:
         if match and match not in short_out:
             short_out.append(match)
 
+    # Dạng "(loại văn bản) (số) <N>" không kèm /năm: khớp duy nhất trên registry
+    type_num_out, _ = resolve_doc_candidates_from_registry(query, list(registry.values()))
+
     # Tên thông thường ("Luật Doanh nghiệp", "thuế GTGT"...) -> alias
     alias_out = _resolve_doc_aliases(query)
 
-    # Gộp 3 nguồn; nếu alias và nguồn khác cho ra số hiệu KHÁC nhau
-    # trong cùng câu hỏi -> mâu thuẫn -> chỉ tin nguồn dạng số (rõ hơn).
-    out = list(dict.fromkeys(found + short_out + alias_out))
+    # Gộp các nguồn; ưu tiên số hiệu tường minh trước alias.
+    out = list(dict.fromkeys(found + short_out + type_num_out + alias_out))
     return out
 
 
@@ -543,5 +626,8 @@ __all__ = [
     "detect_intent",
     "detect_legal_group",
     "extract_anchors",
+    "resolve_doc_candidates_from_registry",
+    "resolve_doc_numbers",
+    "resolve_explicit_doc_numbers",
     "understand",
 ]

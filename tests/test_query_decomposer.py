@@ -709,3 +709,54 @@ def test_planner_splits_two_date_comparison_even_if_llm_returns_one_intent():
     assert len(plan["intents"]) == 2
     assert [item["temporal_operator"] for item in plan["intents"]] == ["BEFORE", "FROM"]
     assert [item["normalized_target_date"] for item in plan["intents"]] == ["2026-07-22", "2026-07-23"]
+
+
+def test_doc_type_number_without_year_resolves_and_fast_paths_without_llm():
+    class MustNotCallLLM:
+        def complete(self, _prompt):
+            raise AssertionError("clear doc type+number query must not call LLM")
+
+    query = "Nội dung Điều 33 Khoản 1 Nghị định 168 quy định gì?"
+    understood = understand(query)
+    assert "168/2025/NĐ-CP" in understood.anchors.doc_numbers
+    assert understood.legal_group == "doanh_nghiep"
+
+    plan = QueryDecomposer(llm=MustNotCallLLM()).plan(query)
+    assert plan["status"] == "single_intent"
+    assert plan["intents"][0]["needs_clarification"] is False
+
+    class Source:
+        def registry(self):
+            return {"168/2025/NĐ-CP": {}, "59/2020/QH14": {}}
+
+        def node(self, node_id):
+            if node_id in {"168_2025_NĐ_CP_D33", "168_2025_NĐ_CP_D33_K1"}:
+                return {"text": "noi dung"}
+            return None
+
+        def children(self, _node_id):
+            return []
+
+    decision = classify_query(query, understood, source=Source())
+    assert decision.route == "exact"
+    assert "168_2025_NĐ_CP_D33_K1" in decision.pin_node_ids()
+
+
+def test_multi_intent_without_multi_docs_calls_triage_llm_only_once():
+    class CountLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, _prompt):
+            self.calls += 1
+            return (
+                '{"intents": ['
+                '{"source_clause": "Nghĩa vụ thuế", "sub_query": "Nghĩa vụ thuế hộ kinh doanh", "triage": "IN_DOMAIN_NEEDS_CLARIFICATION", "clarification": "Sắc thuế nào?"},'
+                '{"source_clause": "mức phạt hộ kinh doanh", "sub_query": "Mức phạt vi phạm thuế hộ kinh doanh", "triage": "IN_DOMAIN_CLEAR"}'
+                ']}'
+            )
+
+    llm = CountLLM()
+    plan = QueryDecomposer(llm=llm).plan("Nghĩa vụ thuế, thời hạn và mức phạt hộ kinh doanh?")
+    assert llm.calls == 1
+    assert plan["status"] == "planned"

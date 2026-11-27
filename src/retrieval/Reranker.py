@@ -68,6 +68,13 @@ def rerank(
     if not candidates:
         return []
 
+    runtime = None
+    started = __import__("time").perf_counter()
+    try:
+        from agents.tracing import current_runtime_trace
+        runtime = current_runtime_trace()
+    except Exception:
+        pass
     m = model if model is not None else _load_reranker(model_name)
     texts = [c.get("text", "") for c in candidates]
 
@@ -98,6 +105,10 @@ def rerank(
     decorated.sort(key=lambda x: (-x["score"], x["_orig_index"]))
     for item in decorated:
         item.pop("_orig_index")
+    if runtime is not None:
+        runtime.event("reranker", model=model_name, candidate_count=len(candidates),
+                      output_count=min(top_n, len(decorated)),
+                      duration_ms=int((__import__("time").perf_counter() - started) * 1000))
     return decorated[:top_n]
 
 

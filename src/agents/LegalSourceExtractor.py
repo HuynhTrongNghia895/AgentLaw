@@ -80,6 +80,9 @@ def html_to_text(raw: str) -> str:
         script_text.append(unescape(script))
 
     combined = visible + "\n" + "\n".join(script_text)
+    # Strip any leftover/escaped HTML tags & repetitive graph/noise markers
+    combined = re.sub(r"<[^>]+>", " ", combined)
+    combined = re.sub(r"(?im)^\s*(?:AMENDS|GUIDES|MIXED)\s*$", "", combined)
     combined = re.sub(r"[ \t]+", " ", combined)
     combined = re.sub(r"\n{3,}", "\n\n", combined)
     return combined.strip()
