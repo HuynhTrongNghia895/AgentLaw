@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextvars
 import itertools
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,6 +32,12 @@ from typing import Any
 _active_runtime: contextvars.ContextVar["RuntimeTrace | None"] = contextvars.ContextVar(
     "agentlaw_runtime_trace", default=None
 )
+
+
+_stage_path: contextvars.ContextVar[tuple[int, ...]] = contextvars.ContextVar(
+    "lexask_stage_path", default=()
+)
+_stage_ids = itertools.count(1)
 
 
 def set_runtime_trace(trace: "RuntimeTrace | None") -> contextvars.Token:
@@ -57,11 +64,50 @@ class RuntimeTrace:
             self.events.append({
                 "kind": kind,
                 "request_id": self.request_id,
+                "thread_id": threading.get_ident(),
+                "stage_path": list(_stage_path.get()),
+                "at_ms": round((time.perf_counter() - self.started_at) * 1000, 3),
                 "duration_ms": data.pop("duration_ms", None),
                 **data,
             })
         except Exception:
             pass
+
+    def debug_event(self, kind: str, **data: Any) -> None:
+        """Opt-in request-local diagnostic payload; never include credentials/headers."""
+        import re
+        def clean(value):
+            if isinstance(value, dict):
+                return {k: clean(v) for k, v in value.items()
+                        if str(k).lower() not in {"api_key", "authorization", "password", "token", "headers"}}
+            if isinstance(value, (list, tuple)):
+                return [clean(v) for v in value]
+            if isinstance(value, str):
+                return re.sub(r"(?i)Bearer\s+[A-Za-z0-9._~-]+|sk-[A-Za-z0-9_-]{12,}", "[REDACTED]", value)
+            return value
+        try:
+            self.event(kind, **clean(data))
+        except Exception:
+            pass
+
+    def hardware_snapshot(self, phase: str) -> None:
+        """Optional measurements; never import torch just to collect statistics."""
+        import os
+        import sys
+        data = {"phase": phase, "logical_cpu_count": os.cpu_count(), "process_cpu_seconds": time.process_time()}
+        try:
+            import psutil
+            proc = psutil.Process()
+            data.update(rss_bytes=proc.memory_info().rss, system_ram_used_bytes=psutil.virtual_memory().used)
+        except (ImportError, OSError, RuntimeError):
+            data["ram_measurement"] = "unavailable"
+        try:
+            torch = sys.modules.get("torch")
+            if torch is not None and torch.cuda.is_initialized():
+                data.update(vram_allocated_bytes=torch.cuda.memory_allocated(), vram_reserved_bytes=torch.cuda.memory_reserved())
+        except (AttributeError, RuntimeError):
+            pass
+        self.event("hardware_snapshot", **data)
 
     def summary(self) -> dict[str, Any]:
         return {
@@ -73,8 +119,8 @@ class RuntimeTrace:
 
 # Atomic sub-operation events whose durations are already recorded by lower
 # modules (Reranker, Neo4jClient, GraphitiBridge, llm, WebSearchAgent). A
-# stage that WRAPS these calls must not add their durations again, so the
-# stage's exclusive time is computed by diffing the events added in its window.
+# stage that WRAPS these calls uses the union of descendant operation intervals,
+# rather than summing overlapping work. Parent paths propagate through to_thread.
 _CHILD_KINDS = {"reranker", "neo4j_query", "graphiti_search", "llm_provider", "web_run"}
 
 
@@ -94,6 +140,8 @@ class RuntimeStage:
         trace = current_runtime_trace()
         self._trace = trace
         self._baseline = len(trace.events) if trace is not None else 0
+        self._stage_id = next(_stage_ids)
+        self._path_token = None
         self._skip = False
 
     def skip(self, status: str = "skipped", reason: str = "") -> None:
@@ -105,13 +153,27 @@ class RuntimeStage:
     def _child_ms(self) -> int:
         if self._trace is None:
             return 0
-        total = 0
+        lo = (self.started - self._trace.started_at) * 1000
+        hi = (time.perf_counter() - self._trace.started_at) * 1000
+        intervals = []
         for ev in self._trace.events[self._baseline:]:
-            if ev.get("kind") in _CHILD_KINDS:
-                total += int(ev.get("duration_ms") or 0)
-        return total
+            if ev.get("kind") not in _CHILD_KINDS or self._stage_id not in ev.get("stage_path", []):
+                continue
+            end = min(float(ev.get("at_ms", hi)), hi)
+            start = max(lo, float(ev.get("at_ms", hi)) - float(ev.get("duration_ms") or 0))
+            if end > start:
+                intervals.append((start, end))
+        total = 0.0
+        right = lo
+        for start, end in sorted(intervals):
+            if end > right:
+                total += end - max(start, right)
+                right = end
+        return int(total)
 
     def __enter__(self) -> "RuntimeStage":
+        if self._trace is not None:
+            self._path_token = _stage_path.set((*_stage_path.get(), self._stage_id))
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -123,9 +185,15 @@ class RuntimeStage:
         payload.setdefault("status", status)
         payload["inclusive_ms"] = inclusive
         payload["exclusive_ms"] = exclusive
+        payload["exclusive_scope"] = "wall_time_minus_union_of_descendant_operations"
+        payload["stage_id"] = self._stage_id
         trace = current_runtime_trace()
-        if trace is not None:
-            trace.event(self.kind, **payload)
+        try:
+            if trace is not None:
+                trace.event(self.kind, **payload)
+        finally:
+            if self._path_token is not None:
+                _stage_path.reset(self._path_token)
 
 from .llm import BaseLLM
 

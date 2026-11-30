@@ -107,7 +107,7 @@ Exact retrieval cần được đối chiếu trực tiếp trên node neo4j. N�
     id: 'mock-clarification',
     role: 'assistant',
     createdAt: Date.now(),
-    content: 'Đã nhận đủ hai câu làm rõ. AgentLaw có thể tiếp tục tra cứu theo loại sắc thuế và loại tổ chức nhận đóng góp.',
+    content: 'Đã nhận đủ hai câu làm rõ. LexAsk có thể tiếp tục tra cứu theo loại sắc thuế và loại tổ chức nhận đóng góp.',
     trace: commonTrace(['Planner', 'Ý 1: đủ dữ kiện', 'Ý 2: gap-fill hoàn tất', 'Retrieval & rerank']),
     clarification: {
       status: 'completed',

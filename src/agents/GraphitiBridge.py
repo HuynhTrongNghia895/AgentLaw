@@ -53,6 +53,15 @@ OLLAMA_API_KEY = os.getenv("OLLAMA_API_KEY", "ollama")
 
 EMBEDDING_DIM = 1024   # BGE-M3
 EMBED_BATCH = 256      # số text mỗi lần forward BGE-M3 (CPU)
+LEGAL_EDGE_METADATA = ("relation_id", "relation_effective_date", "clauses", "source_reference",
+                       "detail_level", "detail_source_clause", "detail_operation_id", "effective_date_source")
+
+
+def _edge_metadata(attrs: dict[str, Any]) -> dict[str, Any]:
+    # Neo4j may return native temporal values; do not leak non-JSON values.
+    return {k: (str(v) if not isinstance(v, (str, int, float, bool, list, dict)) else v)
+            for k in LEGAL_EDGE_METADATA if (v := attrs.get(k)) is not None}
+
 
 
 # ---------------------------------------------------------------------------
@@ -70,7 +79,7 @@ class BgeM3Embedder(EmbedderClient):
 
     def _load(self) -> Any:
         if self._model is None:
-            import embedder as _emb
+            from retrieval import embedder as _emb
 
             self._model = _emb
         return self._model
@@ -468,6 +477,15 @@ class GraphitiBridge:
 
     # -- Search -------------------------------------------------------------
 
+    @staticmethod
+    def _serialize_edge(edge: Any) -> dict[str, Any]:
+        attrs = _edge_metadata(getattr(edge, "attributes", None) or {})
+        return {"fact": edge.fact, "name": edge.name,
+                "source": edge.source_node_uuid, "target": edge.target_node_uuid,
+                "uuid": getattr(edge, "uuid", None), "group_id": getattr(edge, "group_id", None),
+                "valid_at": edge.valid_at.isoformat() if edge.valid_at else None,
+                "attributes": attrs, **attrs}
+
     def search(self, query: str, num_results: int = 10) -> list[dict[str, Any]]:
         """Search trong graphiti (cần embedder, không cần LLM)."""
         if not self.available():
@@ -479,16 +497,7 @@ class GraphitiBridge:
                 group_ids=[self.group_id],
                 num_results=num_results,
             )
-            return [
-                {
-                    "fact": e.fact,
-                    "name": e.name,
-                    "source": e.source_node_uuid,
-                    "target": e.target_node_uuid,
-                    "valid_at": e.valid_at.isoformat() if e.valid_at else None,
-                }
-                for e in edges
-            ]
+            return [self._serialize_edge(e) for e in edges]
 
         try:
             result = self._run(_run())
@@ -542,11 +551,7 @@ class GraphitiBridge:
                 src = by_uuid.get(r.get("source"))
                 dst = by_uuid.get(r.get("target"))
                 out.append({
-                    "fact": r.get("fact"),
-                    "name": r.get("name"),
-                    "source": r.get("source"),
-                    "target": r.get("target"),
-                    "valid_at": r.get("valid_at"),
+                    **r,
                     "source_node": self._node_brief(src),
                     "target_node": self._node_brief(dst),
                 })
@@ -570,21 +575,22 @@ class GraphitiBridge:
         "AMENDS": ("sửa", "sửa đổi", "bổ sung", "amend", "thay đổi"),
         "REPEALS": ("bãi bỏ", "bỏ", "hết hiệu lực", "repeal", "ngưng"),
         "GUIDES": ("hướng dẫn", "hướng dẫn thực hiện", "guide", "giải thích"),
+        "REPLACES": ("thay thế", "replace"),
     }
 
-    # Chỉ 3 quan hệ PHÁP LÝ được đưa vào evidence cho LLM. Cạnh HAS_*
+    # Chỉ quan hệ PHÁP LÝ được đưa vào evidence cho LLM. Cạnh HAS_*
     # (HAS_ARTICLE/HAS_CLAUSE/HAS_POINT/HAS_CHAPTER/HAS_SECTION/HAS_ANNEX)
     # là cạnh cấu trúc nội bộ của graph, không phải quan hệ pháp lý ->
     # luôn bị loại khỏi kết quả search.
-    LEGAL_RELATIONS: tuple[str, ...] = ("AMENDS", "REPEALS", "GUIDES")
+    LEGAL_RELATIONS: tuple[str, ...] = ("AMENDS", "REPEALS", "GUIDES", "REPLACES")
 
     def _relation_filter(self, query: str) -> list[str]:
         """Đoán loại quan hệ người dùng đang hỏi.
 
         - Có từ khóa (sửa/bãi bỏ/hướng dẫn) -> chỉ loại tương ứng.
-        - Không có từ khóa -> trả 3 quan hệ PHÁP LÝ (AMENDS/REPEALS/GUIDES).
+        - Không có từ khóa -> trả các quan hệ PHÁP LÝ được hỗ trợ.
 
-        Luôn trả danh sách KHÔNG RỖNG (trong 3 quan hệ pháp lý) để Cypher
+        Luôn trả danh sách KHÔNG RỖNG các quan hệ pháp lý để Cypher
         không bao giờ leak cạnh HAS_* vào evidence.
         """
         q = (query or "").lower()
@@ -601,7 +607,8 @@ class GraphitiBridge:
         doc_numbers: list[str],
         articles: list[str],
         query: str = "",
-        num_results: int = 10,
+        num_results: int | None = 10,
+        *, strict: bool = False, clause: str = "", point: str = "",
     ) -> list[dict[str, Any]]:
         """Tra cạnh graphiti theo anchor (số hiệu vb + điều). KHÔNG embedding.
 
@@ -613,6 +620,8 @@ class GraphitiBridge:
         - `query`: dùng để đoán loại quan hệ (sửa/bãi bỏ/hướng dẫn).
         """
         if not self.available():
+            if strict:
+                raise RuntimeError("graphiti_unavailable")
             return []
         docs = [d for d in (doc_numbers or []) if d]
         arts = [a for a in (articles or []) if a]
@@ -629,40 +638,47 @@ class GraphitiBridge:
             match_clauses: list[str] = []
             params: dict[str, Any] = {"gid": self.group_id}
             if docs:
-                match_clauses.append(
-                    "(n.so_hieu IN $docs OR m.so_hieu IN $docs)"
-                )
+                match_clauses.append("anchor.so_hieu IN $docs")
                 params["docs"] = docs
             if arts:
-                match_clauses.append(
-                    "(n.dieu IN $arts OR m.dieu IN $arts)"
-                )
+                match_clauses.append("anchor.dieu IN $arts")
                 params["arts"] = arts
+            if clause:
+                match_clauses.append("coalesce(anchor.khoan, '') IN ['', $clause]")
+                params["clause"] = clause
+            if point:
+                match_clauses.append("coalesce(anchor.diem, '') IN ['', $point]")
+                params["point"] = point
             if not match_clauses:
                 return []
 
-            where = " AND ".join(match_clauses)
+            endpoint = " AND ".join(match_clauses)
+            where = "(" + endpoint.replace("anchor.", "n.") + ") OR (" + endpoint.replace("anchor.", "m.") + ")"
             rel_clause = ""
             if rels:
                 rel_clause = " AND e.name IN $rels"
                 params["rels"] = rels
 
+            legal_props = ", ".join(f"e.{key} AS {key}" for key in LEGAL_EDGE_METADATA)
             cypher = (
                 "MATCH (n:Entity)-[e:RELATES_TO]->(m:Entity) "
-                "WHERE e.group_id = $gid "
-                f"AND {where}{rel_clause} "
+                "WHERE e.group_id = $gid AND n.group_id = $gid AND m.group_id = $gid "
+                f"AND ({where}){rel_clause} "
                 "RETURN e.fact AS fact, e.name AS name, "
-                "e.source_uuid AS source, e.target_uuid AS target, "
-                "e.valid_at AS valid_at, "
+                "n.uuid AS source, m.uuid AS target, "
+                "e.uuid AS edge_uuid, e.group_id AS group_id, e.valid_at AS valid_at, "
+                f"{legal_props}, "
                 "n.uuid AS src_uuid, m.uuid AS tgt_uuid, "
                 "n.name AS src_name, m.name AS tgt_name, "
                 "n.kg_id AS src_kg, n.so_hieu AS src_so, n.dieu AS src_dieu, "
-                "n.effective_date AS src_eff, "
+                "n.effective_date AS src_eff, n.khoan AS src_khoan, n.diem AS src_diem, n.phu_luc AS src_annex, "
                 "m.kg_id AS tgt_kg, m.so_hieu AS tgt_so, m.dieu AS tgt_dieu, "
-                "m.effective_date AS tgt_eff "
-                "LIMIT $limit"
+                "m.effective_date AS tgt_eff, m.khoan AS tgt_khoan, m.diem AS tgt_diem, m.phu_luc AS tgt_annex "
+                "ORDER BY e.uuid"
             )
-            params["limit"] = num_results
+            if num_results is not None:
+                cypher += " LIMIT $limit"
+                params["limit"] = num_results
 
             async with driver.session() as session:
                 res = await session.run(cypher, params)
@@ -671,7 +687,10 @@ class GraphitiBridge:
             out: list[dict[str, Any]] = []
             for rec in records:
                 valid_at = rec.get("valid_at")
+                attrs = _edge_metadata(rec)
                 out.append({
+                    "uuid": rec.get("edge_uuid"), "group_id": rec.get("group_id"),
+                    "attributes": attrs, **attrs,
                     "fact": rec.get("fact"),
                     "name": rec.get("name"),
                     "source": rec.get("source"),
@@ -683,7 +702,8 @@ class GraphitiBridge:
                         {
                             "kg_id": rec.get("src_kg"),
                             "so_hieu": rec.get("src_so"),
-                            "dieu": rec.get("src_dieu"),
+                            "dieu": rec.get("src_dieu"), "khoan": rec.get("src_khoan"),
+                            "diem": rec.get("src_diem"), "phu_luc": rec.get("src_annex"),
                             "effective_date": rec.get("src_eff"),
                         },
                     ),
@@ -693,7 +713,8 @@ class GraphitiBridge:
                         {
                             "kg_id": rec.get("tgt_kg"),
                             "so_hieu": rec.get("tgt_so"),
-                            "dieu": rec.get("tgt_dieu"),
+                            "dieu": rec.get("tgt_dieu"), "khoan": rec.get("tgt_khoan"),
+                            "diem": rec.get("tgt_diem"), "phu_luc": rec.get("tgt_annex"),
                             "effective_date": rec.get("tgt_eff"),
                         },
                     ),
@@ -704,6 +725,8 @@ class GraphitiBridge:
         try:
             return self._run(_run())
         except Exception:
+            if strict:
+                raise
             return []
 
     @classmethod
@@ -718,9 +741,13 @@ class GraphitiBridge:
             parts.append(so)
         if dieu:
             parts.append(f"Điều {dieu}")
+        for key, prefix in (("khoan", "Khoản"), ("diem", "Điểm"), ("phu_luc", "Phụ lục")):
+            if props.get(key):
+                parts.append(f"{prefix} {props[key]}")
         loc = " ".join(parts)
         return {
             "uuid": uuid,
+            **{key: props.get(key) for key in ("dieu", "khoan", "diem", "phu_luc")},
             "name": name,
             "citation": f"{loc} ({so})" if (loc and so) else (loc or name or ""),
             "text": "",
@@ -753,6 +780,7 @@ class GraphitiBridge:
             "kg_id": attrs.get("kg_id"),
             "so_hieu": so,
             "nhom_pl": attrs.get("nhom_pl"),
+            **{key: attrs.get(key) for key in ("dieu", "khoan", "diem", "phu_luc", "effective_date")},
         }
 
     @staticmethod

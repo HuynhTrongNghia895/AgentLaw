@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -279,6 +280,7 @@ class VectorStore:
         self.processed_root = Path(processed_root)
         self.index_root = Path(index_root)
         self._cache: dict[str, DatasetIndex] = {}
+        self._cache_lock = threading.Lock()
 
     # -- Helpers -----------------------------------------------------------
 
@@ -429,32 +431,33 @@ class VectorStore:
     # -- Load --------------------------------------------------------------
 
     def load_dataset(self, dataset: str) -> DatasetIndex:
-        if dataset in self._cache:
-            return self._cache[dataset]
+        with self._cache_lock:
+            if dataset in self._cache:
+                return self._cache[dataset]
 
-        folder = self._dir(dataset)
-        npz = np.load(str(folder / "sparse_inv.npz"))
-        rows_meta = json.loads(
-            (folder / "rows.json").read_text("utf-8")
-        )
-        index = DatasetIndex(
-            dataset=dataset,
-            faiss_index=faiss.read_index(
-                str(folder / "dense.index")
-            ),
-            rows_meta=rows_meta,
-            row_texts=[m["text"] for m in rows_meta],
-            sparse={
-                "terms": npz["terms"],
-                "starts": npz["starts"],
-                "rows": npz["rows"],
-                "weights": npz["weights"],
-                "row_l2": npz["row_l2"],
-            },
-            n_rows=len(rows_meta),
-        )
-        self._cache[dataset] = index
-        return index
+            folder = self._dir(dataset)
+            npz = np.load(str(folder / "sparse_inv.npz"))
+            rows_meta = json.loads(
+                (folder / "rows.json").read_text("utf-8")
+            )
+            index = DatasetIndex(
+                dataset=dataset,
+                faiss_index=faiss.read_index(
+                    str(folder / "dense.index")
+                ),
+                rows_meta=rows_meta,
+                row_texts=[m["text"] for m in rows_meta],
+                sparse={
+                    "terms": npz["terms"],
+                    "starts": npz["starts"],
+                    "rows": npz["rows"],
+                    "weights": npz["weights"],
+                    "row_l2": npz["row_l2"],
+                },
+                n_rows=len(rows_meta),
+            )
+            self._cache[dataset] = index
+            return index
 
     def loaded_datasets(self) -> list[str]:
         root = self.index_root / self.SUBDIR

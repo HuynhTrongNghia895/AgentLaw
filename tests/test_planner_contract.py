@@ -174,6 +174,15 @@ class TestScopeRules:
         del item["scope"]
         normalized = normalize_planner_output(_full(intents=[item]))
         assert normalized["intents"][0]["scope"] is None
+        ok, errors = validate_planner_output(normalized)
+        assert ok is False
+        assert errors == ["intent_missing_scope"]
+
+    def test_intent_scope_is_authoritative_over_root_scope(self):
+        data = _full(scope="OUT_OF_DOMAIN", intents=[_intent(scope="IN_DOMAIN")])
+        ok, errors = validate_planner_output(data)
+        assert ok, errors
+        assert data["intents"][0]["scope"] == "IN_DOMAIN"
 
 
 class TestAnchorShape:
@@ -282,7 +291,7 @@ class TestQueryDecomposerFailClosed:
 
     def test_parse_error_fail_closed(self):
         out = self._decomposer("không phải json").plan("Điều 4 quy định gì?")
-        assert out["planner_error"] == "invalid_contract"
+        assert out["planner_error"] == "parse_error"
         assert out["planner_errors"]
         assert out["scope"] == "UNKNOWN"
 

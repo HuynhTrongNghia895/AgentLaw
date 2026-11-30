@@ -113,13 +113,19 @@ class Neo4jClient:
             runtime = current_runtime_trace()
         except Exception:
             pass
-        with self._driver.session() as session:
-            result = session.run(query, **params)
-            out = [dict(record) for record in result]
-        if runtime is not None:
-            runtime.event("neo4j_query", status="ok", result_count=len(out),
-                          duration_ms=int((time.perf_counter() - started) * 1000))
-        return out
+        out = []
+        status = "error"
+        try:
+            with self._driver.session() as session:
+                result = session.run(query, **params)
+                out = [dict(record) for record in result]
+            status = "ok"
+            return out
+        finally:
+            if runtime is not None:
+                runtime.debug_event("neo4j_query", status=status, result_count=len(out),
+                                    query=query, parameters=params, rows=out,
+                                    duration_ms=int((time.perf_counter() - started) * 1000))
 
     def amendments_of(
         self,
@@ -160,6 +166,32 @@ class Neo4jClient:
             params["article"] = article
         return self._query(q, **params)
 
+    def related_provisions(self, so_hieu: str, article: str, clause: str = "", point: str = "") -> list[dict[str, Any]]:
+        """Return both directions with exact source/target provision IDs.
+
+        Article-level relations are included for child anchors. A clause/point
+        anchor excludes siblings, while an article anchor includes descendants.
+        Unknown and future relation dates are retained for temporal adjudication.
+        """
+        match = (
+            "anchor.so_hieu = $so AND ($article = '' OR anchor.dieu = $article) "
+            "AND ($clause = '' OR coalesce(anchor.khoan, '') IN ['', $clause]) "
+            "AND ($point = '' OR coalesce(anchor.diem, '') IN ['', $point])"
+        )
+        query = (
+            "MATCH (src:Article|Clause|Point|Annex)-[r:AMENDS|REPEALS|GUIDES|REPLACES]->(dst:Article|Clause|Point|Annex) "
+            "WHERE r.kind4tier = true AND (" + match.replace("anchor.", "src.") + " OR "
+            + match.replace("anchor.", "dst.") + ") "
+            "RETURN DISTINCT src.id AS from_id, dst.id AS to_id, "
+            "src.so_hieu AS from_document, dst.so_hieu AS to_document, "
+            "type(r) AS relation_type, r.relation_id AS relation_id, "
+            "r.relation_effective_date AS effective_date, r.effective_date_source AS effective_date_source, "
+            "r.clauses AS clauses, r.source_reference AS source_reference, r.detail_level AS detail_level, "
+            "r.detail_source_clause AS detail_source_clause, r.detail_operation_id AS detail_operation_id "
+            "ORDER BY from_id, to_id, relation_type"
+        )
+        return self._query(query, so=so_hieu, article=article, clause=clause or "", point=point or "")
+
     def provision_status(
         self,
         so_hieu: str,
@@ -173,14 +205,16 @@ class Neo4jClient:
           (bị bãi bỏ -> không còn áp dụng).
         - `is_amended`: True nếu có quan hệ AMENDS (bị sửa -> vẫn áp dụng
           theo BẢN HỢP NHẤT, không phải văn bản gốc).
-        - `status`: 'repealed' | 'amended' | 'active' (repealed ưu tiên).
+        - `status`: 'repealed' | 'amended' | 'unknown' (repealed ưu tiên; không suy hiệu lực từ thiếu cạnh).
 
         Chỉ trả quan hệ đã verified có trong graph; không bịa.
         """
         relations = self.amendments_of(
             so_hieu, article=article, as_of_date=as_of_date
         )
-        types = {row.get("relation_type") for row in relations}
+        # Absence of edges is not proof of validity. Unknown dates cannot
+        # establish effect at any requested date.
+        types = {row.get("relation_type") for row in relations if row.get("effective_date")}
         is_repealed = "REPEALS" in types
         is_amended = "AMENDS" in types
         if is_repealed:
@@ -188,7 +222,7 @@ class Neo4jClient:
         elif is_amended:
             status = "amended"
         else:
-            status = "active"
+            status = "unknown"
         return {
             "so_hieu": so_hieu,
             "article": article,

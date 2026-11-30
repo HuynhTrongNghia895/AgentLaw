@@ -42,6 +42,13 @@ class LLMError(RuntimeError):
     """LLM request or configuration failure."""
 
 
+class ProviderError(LLMError):
+    """External service failure, with a safe machine-readable status."""
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class BaseLLM:
     name = "base"
 
@@ -62,6 +69,7 @@ class OpenAICompatibleLLM(BaseLLM):
 
     _EFFORTS = {
         "decomposition_plan": os.getenv("LUNA_PLANNER_EFFORT", "none"),
+        "unified_planner": os.getenv("LUNA_PLANNER_EFFORT", "none"),
         "sub_query_rewrite": os.getenv("LUNA_TOOL_EFFORT", "none"),
         "clarified_intent_rewrite": os.getenv("LUNA_TOOL_EFFORT", "none"),
         "unified_synthesis": os.getenv("LUNA_TOOL_EFFORT", "none"),
@@ -69,12 +77,10 @@ class OpenAICompatibleLLM(BaseLLM):
         "coverage_check": os.getenv("LUNA_TOOL_EFFORT", "none"),
         "route_classify": os.getenv("LUNA_TOOL_EFFORT", "none"),
         "synthesis": os.getenv("LUNA_SYNTHESIS_EFFORT", "low"),
-        "synthesis_per_intent": os.getenv("LUNA_SYNTHESIS_EFFORT", "low"),
-        "web_summary": os.getenv("LUNA_WEB_SUMMARY_EFFORT", "low"),
-        "conflict_resolution": os.getenv("LUNA_CONFLICT_EFFORT", "low"),
     }
     _MAX_TOKENS = {
         "decomposition_plan": 2048,
+        "unified_planner": 4096,
         "sub_query_rewrite": 1024,
         "clarified_intent_rewrite": 1024,
         "unified_synthesis": 2048,
@@ -82,9 +88,6 @@ class OpenAICompatibleLLM(BaseLLM):
         "coverage_check": 1024,
         "route_classify": 256,
         "synthesis": 4096,
-        "synthesis_per_intent": 4096,
-        "web_summary": 2048,
-        "conflict_resolution": 4096,
     }
 
     def __init__(self, api_key: str = OPENAI_API_KEY, base_url: str = OPENAI_BASE_URL,
@@ -97,23 +100,36 @@ class OpenAICompatibleLLM(BaseLLM):
         self.max_retries = max(0, max_retries)
         self._purpose_local = threading.local()
         self._purpose = "llm"
-        self.last_usage: dict[str, Any] = {}
+        self.last_usage = {}
+
+    @property
+    def last_usage(self) -> dict[str, Any]:
+        return getattr(self._purpose_local, "usage", {})
+
+    @last_usage.setter
+    def last_usage(self, usage: dict[str, Any]) -> None:
+        self._purpose_local.usage = usage
 
     def available(self) -> bool:
         return bool(self.api_key and self.base_url and self.model)
 
     def set_purpose(self, purpose: str) -> None:
         val = purpose or "llm"
-        self._purpose = val
         self._purpose_local.value = val
 
     def _payload(self, prompt: str) -> dict[str, Any]:
         purpose = getattr(self._purpose_local, "value", self._purpose)
+        cap = self._MAX_TOKENS.get(purpose, 2048)
+        cap_env = {"unified_planner": "LUNA_PLANNER_MAX_TOKENS", "synthesis": "LUNA_SYNTHESIS_MAX_TOKENS"}.get(purpose)
+        if cap_env and os.getenv(cap_env):
+            cap = int(os.environ[cap_env])
+            if cap < 1:
+                raise ValueError(f"{cap_env} must be positive")
         payload: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": self._MAX_TOKENS.get(purpose, 2048),
-            "temperature": 0,
+            "max_tokens": cap,
+            "temperature": 0.2 if purpose == "synthesis" else 0,
         }
         if OPENAI_SEND_REASONING:
             payload["reasoning"] = {"effort": self._EFFORTS.get(purpose, "low")}
@@ -127,7 +143,9 @@ class OpenAICompatibleLLM(BaseLLM):
         started = time.perf_counter()
         if runtime is not None:
             runtime.event("llm_start", provider=self.name, model=self.model, purpose=purpose)
-        body = json.dumps(self._payload(prompt), ensure_ascii=False).encode("utf-8")
+        payload = self._payload(prompt)
+        self.last_usage = {}
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(
             f"{self.base_url}/chat/completions", data=body,
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
@@ -135,6 +153,8 @@ class OpenAICompatibleLLM(BaseLLM):
         )
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            attempt_started = time.perf_counter()
+            retry_reason = None
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:
                     data = json.loads(response.read().decode("utf-8"))
@@ -147,31 +167,38 @@ class OpenAICompatibleLLM(BaseLLM):
                 if runtime is not None:
                     runtime.event("llm_provider", provider=self.name, model=self.model,
                                   purpose=purpose, duration_ms=int((time.perf_counter() - started) * 1000),
-                                  attempt=attempt, retry_count=attempt, status="ok")
+                                  attempt=attempt, retry_count=attempt, status="ok", usage=dict(self.last_usage),
+                                  attempt_duration_ms=int((time.perf_counter()-attempt_started)*1000),
+                                  prompt_chars=len(prompt), finish_reason=choices[0].get("finish_reason") if choices else None,
+                                  requested_reasoning_effort=(payload.get("reasoning") or {}).get("effort"),
+                                  requested_max_tokens=payload.get("max_tokens"))
                 return text.strip()
             except urllib.error.HTTPError as exc:
+                retry_reason = f"http_{exc.code}"
                 detail = exc.read().decode("utf-8", errors="replace")[:500]
-                last_error = LLMError(f"Lỗi OpenAI-compatible HTTP {exc.code}: {detail}")
-                if exc.code in {400, 401, 402, 403, 404}:
+                last_error = ProviderError(f"Lỗi OpenAI-compatible HTTP {exc.code}", exc.code)
+                if exc.code not in {408, 409, 425, 429, 500, 502, 503, 504}:
                     break
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
+                retry_reason = type(exc).__name__
             if attempt < self.max_retries:
-                retry_sleep = min(1.0 * (attempt + 1), 2.0)
+                retry_sleep = min(2.0 ** (attempt + 1), 8.0)
                 if runtime is not None:
                     runtime.event("llm_retry", provider=self.name, model=self.model,
                                   purpose=purpose, attempt=attempt + 1,
-                                  retry_sleep_ms=int(retry_sleep * 1000))
+                                  retry_sleep_ms=int(retry_sleep * 1000),
+                                  reason=retry_reason, attempt_duration_ms=int((time.perf_counter()-attempt_started)*1000))
                 time.sleep(retry_sleep)
         runtime = _runtime_trace()
         if runtime is not None:
             runtime.event("llm_provider", provider=self.name, model=self.model,
                           purpose=purpose, duration_ms=int((time.perf_counter() - started) * 1000),
-                          attempt=self.max_retries, retry_count=self.max_retries,
-                          status="error", error_type=type(last_error).__name__ if last_error else "LLMError")
+                          attempt=attempt, retry_count=attempt,
+                          status="error", error_type=type(last_error).__name__ if last_error else "LLMError", upstream_status=getattr(last_error, "status_code", None))
         if isinstance(last_error, LLMError):
             raise last_error
-        raise LLMError(f"Lỗi gọi OpenAI-compatible backend: {last_error}") from last_error
+        raise ProviderError("Lỗi kết nối dịch vụ AI") from last_error
 
 
 class OllamaLLM(BaseLLM):
@@ -202,7 +229,7 @@ class OllamaLLM(BaseLLM):
             raise LLMError(f"Ollama không khả dụng tại {self.base_url}")
         payload = {"model": self.model, "prompt": prompt, "stream": False,
                    "options": {"temperature": 0.2, "num_ctx": 8192,
-                               "num_predict": 1024 if self._purpose in {"synthesis", "synthesis_per_intent", "conflict_resolution"} else 512}}
+                               "num_predict": 1024 if self._purpose == "synthesis" else 512}}
         if self.model.lower().startswith("qwen3"):
             payload["think"] = False
         try:
@@ -264,6 +291,7 @@ class FallbackLLM(BaseLLM):
 
     def complete(self, prompt: str) -> str:
         errors: list[str] = []
+        last_error = None
         for backend in self.backends:
             if not backend.available():
                 errors.append(f"{backend.name}: không khả dụng")
@@ -271,7 +299,10 @@ class FallbackLLM(BaseLLM):
             try:
                 return backend.complete(prompt)
             except LLMError as exc:
+                last_error = exc
                 errors.append(str(exc))
+        if isinstance(last_error, ProviderError):
+            raise last_error
         raise LLMError("Không backend LLM nào trả lời được: " + "; ".join(errors))
 
     def active_backend(self) -> str | None:

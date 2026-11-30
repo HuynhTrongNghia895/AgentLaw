@@ -78,47 +78,27 @@ def test_api_normalizes_and_deduplicates_relations():
         "citation": "296/2026/NĐ-CP Điều 1",
         "excerpt": "Added text",
         "relationType": "AMENDS",
+        "relationLabel": "Sửa đổi, bổ sung",
         "effectiveDate": "2026-07-23",
     }
 
 
 def test_synthesis_error_metadata_and_answer_do_not_expose_exception():
-    from agents.LegalRetrieval import LegalRetrievalAgent
-    from retrieval.QueryUnderstanding import understand
+    from agents.GroundedSynthesis import generate
 
     secret = "provider-secret-raw-debug"
-    agent = LegalRetrievalAgent.__new__(LegalRetrievalAgent)
-    agent.top_k = 1
-    agent.rerank_fn = None
-    agent._rerank_fn_cache = None
-    agent.graphiti = None
-    agent._graph_relation_keys = set()
-    agent._final_rerank = lambda _q, ev, facts, **_kw: (ev, facts, 0.0)
-    agent._pin_ids = lambda _u: []
-    agent._needs_relation = lambda *_args: False
-    agent._status_block = lambda *_args: ""
-    agent._verified_pins = lambda *_args: []
-    agent._grounded_fallback_text = lambda *_args: "Grounded fallback answer"
-    agent._tag_evidence_group = lambda ev, *_args: list(ev)
-    agent._claim_evidence_review = lambda *_args: []
 
     class RaisingLLM:
-        def set_purpose(self, _purpose):
-            pass
-
         def complete(self, _prompt):
             raise RuntimeError(secret)
 
-    agent.llm = RaisingLLM()
-    result = agent._synthesize(
-        "question", understand("question"),
-        SimpleNamespace(route="vector", confidence=0.5, five_route="", datasets=[]),
-        [],
-    )
-    assert result.metadata.get("llm_error") is True
-    assert "llm_error_detail" not in result.metadata
-    assert secret not in result.answer
-    assert secret not in repr(result.to_dict())
+    records = [{"intent_id": "i1", "evidence_status": "candidate",
+                "primary_evidence": [{"evidence_id": "e1", "intent_id": "i1", "text": "Fixture"}],
+                "resolution": {"sections": [{"section_id":"i1:1","label":"","reference_only":False,"evidence_ids":["e1"]}]}}]
+    result, metadata = generate(RaisingLLM(), "question", records)
+    assert result == {}
+    assert metadata == {"status": "extractive_only", "calls": 1, "reason": "RuntimeError"}
+    assert secret not in repr((result, metadata))
 
 
 def test_chat_endpoint_error_response_is_generic(monkeypatch):
@@ -129,6 +109,11 @@ def test_chat_endpoint_error_response_is_generic(monkeypatch):
             raise RuntimeError("provider-secret-raw-debug")
 
     monkeypatch.setattr(api_server, "get_orchestrator", lambda: ExplodingOrchestrator())
+    # Supply a valid Planner result so this test reaches the execution failure.
+    monkeypatch.setattr(api_server.QueryDecomposer, "plan", lambda *_args: {
+        "planner_contract": "unified_v1", "interaction_type": "NORMAL_QUERY",
+        "scope": "IN_DOMAIN", "query_status": "READY", "intents": [],
+    })
     try:
         asyncio.run(api_server.chat_endpoint(ChatRequest(message="question")))
     except HTTPException as exc:
@@ -170,6 +155,7 @@ def test_relation_dedupe_preserves_all_canonical_fields(monkeypatch):
         "citation": "108/2025/QH15 Điều 2",
         "excerpt": "Guidance text",
         "relationType": "GUIDES",
+        "relationLabel": "Hướng dẫn thi hành",
         "effectiveDate": "2026-01-01",
     }
 

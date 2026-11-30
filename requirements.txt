@@ -18,3 +18,7 @@ faiss-cpu
 flagembedding
 # Giai đoạn 3 (graph pháp lý - Neo4j):
 neo4j
+
+# Text-layer legal PDF retrieval
+pypdf==5.9.0
+tavily-python==0.8.5

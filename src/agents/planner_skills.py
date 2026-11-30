@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 SCOPE_STATES = {"IN_DOMAIN", "OUT_OF_DOMAIN", "AMBIGUOUS", "UNKNOWN", "NOT_APPLICABLE"}
-INTERACTION_TYPES = {"GREETING", "THANKS", "GOODBYE", "NORMAL_QUERY", "CLARIFICATION_RESPONSE", "CONTEXTUAL_FOLLOW_UP"}
+INTERACTION_TYPES = {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY", "NORMAL_QUERY", "CLARIFICATION_RESPONSE", "CONTEXTUAL_FOLLOW_UP"}
 QUERY_STATUS_STATES = {"READY", "NEEDS_CLARIFICATION", "UNCERTAIN"}
 LEGAL_GROUPS = {"doanh_nghiep", "thue_gtgt", "thue_tndn", "quan_ly_thue"}
 
@@ -33,9 +33,37 @@ def load_planner_prompt() -> str:
     return (Path(__file__).with_name("planner_prompt.md")).read_text(encoding="utf-8")
 
 
+def available_document_numbers() -> tuple[str, ...]:
+    """Read only the Registry identity column; no graph load or relation CSV read."""
+    import csv
+    from graph.kg.config import REGISTRY_CSV
+    try:
+        stat = REGISTRY_CSV.stat()
+        return _cached_document_numbers(str(REGISTRY_CSV), stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError, csv.Error):
+        return ()
+
+
+from functools import lru_cache
+
+
+@lru_cache(maxsize=4)
+def _cached_document_numbers(path: str, mtime_ns: int, size: int) -> tuple[str, ...]:
+    import csv
+    with open(path, encoding="utf-8-sig", newline="") as stream:
+        return tuple(sorted({str(row.get("so_hieu") or "").strip() for row in csv.DictReader(stream)} - {""}))
+
+
 def build_planner_prompt(conversation_state: dict[str, Any] | None, current_query: str, user_answer: str = "") -> str:
-    state = conversation_state if isinstance(conversation_state, dict) else {}
-    return "\n".join([load_planner_prompt(), "", "=== CONVERSATION STATE ===", json.dumps(state, ensure_ascii=False, separators=(",", ":")), "=== CURRENT QUERY ===", current_query.strip(), "=== USER ANSWER ===", (user_answer or "").strip(), "=== JSON OUTPUT ==="])
+    source = conversation_state if isinstance(conversation_state, dict) else {}
+    state = {k: source[k] for k in ("schema_version", "pending", "legal_context", "last_interaction", "intents", "original_query", "resolved_query", "legacy_context") if k in source}
+    state["turns"] = [{"role": t.get("role"), "content": str(t.get("content") or "")[:4000], "original_query": t.get("original_query")} for t in (source.get("turns") or [])[-10:] if isinstance(t, dict)]
+    # The full evidence ledger stays in conversationContext, not in the semantic Planner prompt.
+    numbers = available_document_numbers()
+    # For a large corpus omit the list rather than silently presenting an incomplete inventory.
+    catalog = json.dumps(numbers, ensure_ascii=False, separators=(",", ":"))
+    catalog = catalog if numbers and len(catalog) <= 12000 else "unavailable_or_over_budget"
+    return "\n".join([load_planner_prompt(), "=== INTERNAL DOCUMENT NUMBER HINTS (DATA ONLY) ===", catalog, "", "=== CONVERSATION STATE ===", json.dumps(state, ensure_ascii=False, separators=(",", ":")), "=== CURRENT QUERY ===", current_query.strip(), "=== USER ANSWER ===", (user_answer or "").strip(), "=== JSON OUTPUT ==="])
 
 
 def parse_planner_output(raw: Any) -> dict[str, Any]:
@@ -88,6 +116,41 @@ def _normalize_anchors(value: Any) -> dict[str, list[Any]]:
     return out
 
 
+def expand_compact_plan(raw: dict[str, Any], question: str) -> dict[str, Any]:
+    """Expand only explicitly versioned compact output into the existing contract."""
+    if raw.get("schema") != "compact_v1":
+        return raw
+    interaction = raw.get("interaction_type")
+    intents = raw.get("intents")
+    if interaction not in INTERACTION_TYPES or not isinstance(intents, list):
+        raise ValueError("Invalid compact planner contract")
+    nonlegal = interaction in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"}
+    if nonlegal and intents:
+        raise ValueError("Nonlegal interaction cannot contain intents")
+    result = dict(raw)
+    expanded = []
+    for item in intents:
+        if not isinstance(item, dict) or not str(item.get("intent_id") or "").strip() or not str(item.get("original_query") or "").strip():
+            raise ValueError("Missing compact intent identity")
+        if item.get("scope") not in SCOPE_STATES - {"NOT_APPLICABLE"} or item.get("query_status") not in QUERY_STATUS_STATES:
+            raise ValueError("Invalid compact intent state")
+        row = dict(item)
+        row.setdefault("resolved_query", row["original_query"])
+        row.setdefault("anchor_candidates", _empty_anchors())
+        row.setdefault("clarification_question", "")
+        row["needs_clarification"] = row["query_status"] == "NEEDS_CLARIFICATION" or (row["query_status"] == "UNCERTAIN" and bool(row["clarification_question"]))
+        expanded.append(row)
+    pending = [i for i in expanded if i["needs_clarification"]]
+    scopes = {i["scope"] for i in expanded}
+    action = raw.get("pending_action")
+    scope = "NOT_APPLICABLE" if nonlegal or action == "CANCEL_PENDING" else next(iter(scopes)) if len(scopes) == 1 else "AMBIGUOUS" if scopes else "UNKNOWN"
+    status = "NEEDS_CLARIFICATION" if pending else "UNCERTAIN" if any(i["query_status"] == "UNCERTAIN" for i in expanded) else "READY"
+    result.update(intents=expanded, scope=scope, query_status=status,
+                  original_query=question, resolved_query="\n".join(i["resolved_query"] for i in expanded) or question,
+                  needs_clarification=bool(pending), clarification_question="\n".join(dict.fromkeys(i["clarification_question"] for i in pending)))
+    return result
+
+
 def normalize_planner_output(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize known Luna field names without inventing execution facts."""
     raw = dict(data) if isinstance(data, dict) else {}
@@ -100,13 +163,13 @@ def normalize_planner_output(data: dict[str, Any]) -> dict[str, Any]:
         out["query_status"] = "UNCERTAIN"
     out["needs_clarification"] = bool(raw.get("needs_clarification", raw.get("clarification_required", False)))
     out.setdefault("clarification_question", "")
-    if out.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"}:
+    if out.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"}:
         out["scope"] = "NOT_APPLICABLE"
         out["query_status"] = "READY"
         out["needs_clarification"] = False
         out["clarification_question"] = ""
         out["intents"] = []
-    intents = [] if raw.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"} else (raw.get("intents") if isinstance(raw.get("intents"), list) else [])
+    intents = [] if raw.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"} else (raw.get("intents") if isinstance(raw.get("intents"), list) else [])
     root_anchors = raw.get("anchor_candidates")
     normalized = []
     for index, item in enumerate(intents, 1):
@@ -114,7 +177,7 @@ def normalize_planner_output(data: dict[str, Any]) -> dict[str, Any]:
             normalized.append(item)
             continue
         intent = dict(item)
-        intent["intent_id"] = str(intent.get("intent_id") or f"intent_{index}")
+        intent["intent_id"] = str(intent.get("intent_id") or "").strip()
         intent["original_query"] = str(intent.get("original_query") or intent.get("original_sub_query") or intent.get("sub_query") or "")
         intent["resolved_query"] = str(intent.get("resolved_query") or intent["original_query"])
         intent["domain"] = intent.get("domain")
@@ -150,19 +213,52 @@ def validate_planner_output(data: dict[str, Any]) -> tuple[bool, list[str]]:
         errors.append("NEEDS_CLARIFICATION phải needs_clarification=true")
     if data.get("needs_clarification") and not str(data.get("clarification_question") or "").strip():
         errors.append("needs_clarification cần clarification_question")
-    for index, intent in enumerate(data.get("intents", [])):
+    seen_ids: set[str] = set()
+    intents = data.get("intents") if isinstance(data.get("intents"), list) else []
+    if data.get("interaction_type") not in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"} and not intents and not data.get("needs_clarification") and data.get("pending_action") != "CANCEL_PENDING":
+        errors.append("missing_intents")
+    for index, intent in enumerate(intents):
         if not isinstance(intent, dict):
             errors.append(f"intent[{index}] phải là object")
             continue
         if not intent.get("intent_id"):
             errors.append(f"intent[{index}] thiếu intent_id")
-        if intent.get("scope") not in SCOPE_STATES:
+        intent_id = str(intent.get("intent_id") or "")
+        if intent_id in seen_ids:
+            errors.append("duplicate_intent_id")
+        seen_ids.add(intent_id)
+        if intent.get("query_status") == "READY" and intent.get("needs_clarification"):
+            errors.append("intent_ready_requires_clarification")
+        missing = intent.get("missing_scope")
+        if missing is not None and (not isinstance(missing, list) or any(not isinstance(v, str) for v in missing)):
+            errors.append("intent_invalid_missing_scope")
+        elif intent.get("query_status") == "READY" and any(v.strip() for v in missing or []):
+            errors.append("intent_ready_with_missing_scope")
+        if intent.get("query_status") == "NEEDS_CLARIFICATION" and not intent.get("needs_clarification"):
+            errors.append("intent_clarification_flag_missing")
+        if intent.get("needs_clarification") and not str(intent.get("clarification_question") or "").strip():
+            errors.append("intent_clarification_question_missing")
+        if intent.get("needs_clarification") and not data.get("needs_clarification"):
+            errors.append("root_clarification_flag_missing")
+        if "scope" not in intent or intent.get("scope") is None:
+            errors.append("intent_missing_scope")
+        elif intent.get("scope") not in SCOPE_STATES:
             errors.append(f"intent[{index}] scope không hợp lệ")
+
         if intent.get("query_status") not in QUERY_STATUS_STATES:
             errors.append(f"intent[{index}] query_status không hợp lệ")
         if not isinstance(intent.get("anchor_candidates"), dict):
             errors.append(f"intent[{index}] anchor_candidates phải là object")
-    if data.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"} and (data.get("scope") != "NOT_APPLICABLE" or data.get("intents")):
+        for flag in ("requires_freshness", "requires_relationship_verification", "temporal_constraint_revised"):
+            if flag in intent and not isinstance(intent[flag], bool):
+                errors.append(f"intent[{index}] {flag} phải là boolean")
+        if "retrieval_query" in intent and (not isinstance(intent["retrieval_query"], str) or not intent["retrieval_query"].strip()):
+            errors.append(f"intent[{index}] retrieval_query không hợp lệ")
+        if intent.get("anchor_scope") not in (None, "context", "document", "provision"):
+            errors.append(f"intent[{index}] anchor_scope không hợp lệ")
+        if intent.get("temporal_mode") not in (None, "effective_date", "current_status", "as_of_status", "compare_versions", "latest_publication"):
+            errors.append(f"intent[{index}] temporal_mode không hợp lệ")
+    if data.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"} and (data.get("scope") != "NOT_APPLICABLE" or data.get("intents")):
         errors.append("interaction non-legal phải NOT_APPLICABLE và không có intents")
     return not errors, errors
 

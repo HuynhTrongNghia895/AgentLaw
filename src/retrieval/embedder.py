@@ -47,12 +47,12 @@ LENGTH_BUCKETS: tuple[tuple[int, int], ...] = (
     (10**9, 2),
 )
 
-# CPU-only (đã verify: không có torch/cuda trong repo). FP16 trên CPU không
-# có lợi (chậm + trôi số) -> chạy fp32.
+# Keep query embeddings on CPU to reserve limited VRAM for reranking.
 USE_FP16 = False
 
 _MODEL_CACHE: dict[str, Any] = {}
 _LOAD_LOCK = threading.Lock()
+_ENCODE_LOCK = threading.Lock()
 
 
 def _load_model(
@@ -84,6 +84,7 @@ def _load_model(
             model_name,
             use_fp16=use_fp16,
             normalize_embeddings=True,
+            devices=["cpu"],
         )
         _MODEL_CACHE[key] = model
         return model
@@ -171,13 +172,14 @@ def embed_texts(
     def _run(idxs: list[int], batch_size: int) -> None:
         for start in range(0, len(idxs), batch_size):
             chunk = idxs[start:start + batch_size]
-            res = m.encode(
-                [items[i] for i in chunk],
-                batch_size=batch_size,
-                max_length=MAX_LENGTH,
-                return_dense=True,
-                return_sparse=True,
-            )
+            with _ENCODE_LOCK:
+                res = m.encode(
+                    [items[i] for i in chunk],
+                    batch_size=batch_size,
+                    max_length=MAX_LENGTH,
+                    return_dense=True,
+                    return_sparse=True,
+                )
             d = _dense_from_result(res)
             for j, i in enumerate(chunk):
                 dense_parts[i] = d[j]
@@ -211,15 +213,19 @@ def embed_query(
     dense: float32 [DENSE_DIM], đã L2-normalize.
     sparse: dict {token_id:int, weight:float}.
     """
-    m = model if model is not None else _load_model()
+    import time
+    from agents.tracing import RuntimeStage
+    with RuntimeStage("embedding_model_load", device="cpu", model=MODEL_NAME):
+        m = model if model is not None else _load_model()
 
-    res = m.encode(
-        [query],
-        batch_size=ENCODER_BATCH_SIZE,
-        max_length=MAX_LENGTH,
-        return_dense=True,
-        return_sparse=True,
-    )
+    with RuntimeStage("embedding_inference", device="cpu", model=MODEL_NAME, query_chars=len(query)), _ENCODE_LOCK:
+        res = m.encode(
+            [query],
+            batch_size=ENCODER_BATCH_SIZE,
+            max_length=MAX_LENGTH,
+            return_dense=True,
+            return_sparse=True,
+        )
 
     dense = _dense_from_result(res, 0).reshape(DENSE_DIM)
     sparse = _sparse_from_result(res, 0)

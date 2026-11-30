@@ -118,10 +118,12 @@ def materialize(
     lines: list[str] = []
     visited = {node.node_id}
 
-    def subtree_has_text(parent: KgNode) -> bool:
+    def subtree_has_text(parent: KgNode, path: frozenset[str] = frozenset()) -> bool:
+        if parent.node_id in path:
+            return False
         if parent.text and parent.text.strip():
             return True
-        return any(subtree_has_text(child) for child in child_map.get(parent.node_id, []))
+        return any(subtree_has_text(child, path | {parent.node_id}) for child in child_map.get(parent.node_id, []))
 
     def append_subtree(parent: KgNode) -> None:
         for child in child_map.get(parent.node_id, []):
@@ -172,6 +174,7 @@ def materialize(
         "diem": node.diem,
         "phu_luc": node.phu_luc,
         "so_hieu": node.so_hieu,
+        "has_provision_text": subtree_has_text(node),
     }
     if include_status:
         note = _effective_note(node, doc_meta)

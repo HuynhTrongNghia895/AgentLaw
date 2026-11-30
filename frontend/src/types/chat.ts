@@ -37,6 +37,7 @@ export interface WebExtractedItem {
   url: string
   date?: string
   authorityTier?: 'official' | 'secondary' | 'unknown'
+  sourceRole?: 'legal_text' | 'reference'
   extractedPoints: string[]
   warning: string
 }
@@ -49,6 +50,9 @@ export interface VerificationBanner {
 
 export interface Citation {
   id: string
+  evidence_id?: string
+  intent_id?: string
+  node_id?: string
   title: string
   documentName: string
   sourceLabel: string
@@ -96,6 +100,7 @@ export interface ChatMessage {
   verificationBanner?: VerificationBanner
   citations?: Citation[]
   clarification?: ClarificationState
+  clarificationOriginalQuestion?: string
 }
 
 export interface ChatSession {

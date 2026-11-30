@@ -69,7 +69,7 @@ class ApiChatService implements ChatService {
       message: question,
       userAnswer: userAnswer || '',
       conversationContext:
-        typeof session.conversationContext === 'string' ? session.conversationContext : '',
+        session.conversationContext ?? null,
       plannerState: session.plannerState || null,
     }
 
@@ -85,7 +85,7 @@ class ApiChatService implements ChatService {
       if (netErr instanceof DOMException && netErr.name === 'AbortError') throw netErr
       const msg = netErr instanceof Error ? netErr.message : String(netErr)
       throw new Error(
-        `Không thể kết nối tới máy chủ AgentLaw tại ${API_BASE_URL}. Vui lòng kiểm tra xem backend đã được khởi động chưa. (${msg})`,
+        `Không thể kết nối tới máy chủ LexAsk tại ${API_BASE_URL}. Vui lòng kiểm tra xem backend đã được khởi động chưa. (${msg})`,
       )
     }
 
@@ -102,7 +102,7 @@ class ApiChatService implements ChatService {
       } catch {
         // use default errorDetail
       }
-      throw new Error(`Lỗi máy chủ AgentLaw: ${errorDetail}`)
+      throw new Error(`Lỗi máy chủ LexAsk: ${errorDetail}`)
     }
 
     const data = await response.json()
@@ -119,7 +119,7 @@ class ApiChatService implements ChatService {
       sections: [{
         children: [
           new Paragraph({
-            children: [new TextRun({ text: 'AgentLaw - Kết quả tra cứu', bold: true, size: 32 })],
+            children: [new TextRun({ text: 'LexAsk - Kết quả tra cứu', bold: true, size: 32 })],
           }),
           ...content
             .split('\n')
@@ -131,7 +131,7 @@ class ApiChatService implements ChatService {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = `agentlaw-${messageId}.docx`
+    anchor.download = `lexask-${messageId}.docx`
     anchor.click()
     URL.revokeObjectURL(url)
   }

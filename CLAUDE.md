@@ -99,3 +99,107 @@ Nguồn dữ liệu pháp lý chính nằm trong `data/metadata/`, đặc biệt
 ## Ngôn ngữ
 
 Phản hồi cho user chỉ dùng Tiếng Việt và English (thuật ngữ, tên code). Không dùng ngôn ngữ khác.
+
+## 8. Quy trình thực hiện task
+
+### Trước khi triển khai
+
+Với task có một trong các đặc điểm sau:
+
+- sửa từ 2 file trở lên;
+- thay đổi schema, API, prompt, state hoặc architecture;
+- thay đổi ownership hoặc behavior ảnh hưởng downstream;
+- chưa rõ root cause hoặc có nhiều cách sửa hợp lý;
+
+agent phải:
+
+1. Đọc file task và các file được task tham chiếu trực tiếp.
+2. Nêu rõ:
+   - behavior hiện tại;
+   - root cause đã xác nhận;
+   - behavior mong muốn;
+   - các file dự kiến sửa;
+   - các file xác định không sửa.
+3. Đưa ra implementation plan ngắn.
+4. Hỏi các điểm còn mơ hồ.
+5. Chờ user duyệt trước khi chỉnh sửa.
+
+Task đơn giản, chỉ sửa một file và không thay đổi behavior có thể thực hiện trực tiếp.
+
+### Quyền ưu tiên của task file
+
+- `CLAUDE.md` chứa quy tắc làm việc chung của repository.
+- File task chứa mục tiêu, phạm vi, file được phép sửa, giới hạn khám phá, test được phép chạy và acceptance criteria.
+- Agent phải tuân thủ các giới hạn cụ thể trong file task.
+- File task không được override security rules hoặc architecture invariants.
+- Nếu file task mâu thuẫn với quy tắc repository, agent phải dừng và hỏi user.
+
+### Kiểm soát phạm vi
+
+- Không sửa ngoài phạm vi `In scope`.
+- Không audit downstream consumer không liên quan.
+- Không sửa compatibility code chỉ để làm legacy test pass.
+- Nếu cần đọc hoặc sửa file ngoài scope:
+  1. dừng trước khi thực hiện;
+  2. nêu dependency trực tiếp;
+  3. giải thích vì sao file đó cần thiết;
+  4. hỏi user có cho phép mở rộng không.
+- Vấn đề ngoài scope phải được ghi nhận là `deferred`, không tự xử lý.
+
+### Giới hạn khám phá mặc định
+
+Nếu file task không quy định khác:
+
+- Đọc tối đa 5 file ở vòng đầu.
+- Chỉ search trong các thư mục liên quan trực tiếp.
+- Tối đa 3 lượt search có giới hạn thư mục.
+- Không grep toàn repository.
+- Không đọc toàn bộ file lớn nếu chưa xác định đoạn liên quan.
+- Không tự audit toàn bộ consumer của một symbol hoặc schema.
+- Nếu cần đọc file thứ 6 hoặc search rộng hơn, phải giải thích lý do trước.
+
+### Kiểm thử và verification
+
+- Chỉ chạy test được liệt kê trong file task.
+- Nếu file task không liệt kê test, chỉ chạy targeted test trực tiếp liên quan đến behavior đã sửa.
+- Chạy `py_compile` cho các module Python đã sửa.
+- Không chạy full test suite, benchmark, live Luna, live KG, Web hoặc ingestion nếu chưa được yêu cầu.
+- Nếu test fail do vấn đề ngoài scope, không tự sửa; báo rõ và ghi nhận là `deferred`.
+- Báo cáo riêng:
+  - `passed`;
+  - `failed`;
+  - `skipped`;
+  - `blocked`;
+  - `unverified`.
+- Không tuyên bố hoàn thành một phase nếu mới chỉ kiểm chứng boundary của phase đó.
+
+### Đơn vị triển khai
+
+- Mỗi phiên implementation chỉ được thực hiện một task/work package được user chỉ định rõ.
+- Không tự chuyển sang task kế tiếp dù dependency đã sẵn sàng.
+- Trước khi sửa, task file phải có đủ: mục tiêu; current behavior/root cause; target behavior; files bắt buộc đọc; files được phép sửa; files không được sửa; interfaces/contracts; targeted tests; verification; out of scope; deferred items; dependency và điều kiện bắt đầu.
+- Nếu task file thiếu thông tin cần thiết hoặc code thực tế mâu thuẫn với plan, phải dừng và hỏi user; không tự suy diễn.
+- Nếu cần file ngoài danh sách của task, phải dừng trước khi đọc hoặc sửa và xin phép mở rộng.
+- Kết thúc phiên sau verification của task hiện tại và báo cáo trạng thái; không thực hiện task tiếp theo trong cùng phiên nếu user chưa giao rõ.
+
+### Stop conditions
+
+Phải dừng và hỏi user nếu xảy ra một trong các trường hợp sau:
+
+- cần đọc hoặc sửa file ngoài scope;
+- interface hoặc behavior thực tế khác với plan;
+- thiếu fixture/test để chứng minh behavior mục tiêu;
+- phát sinh policy hoặc architecture decision mới;
+- task vượt giới hạn một phiên;
+- cần thay đổi schema, API, prompt, model/provider hoặc thứ tự xử lý ngoài plan đã duyệt.
+
+### Khi nào phải hỏi lại
+
+Agent phải hỏi user trước khi sửa nếu:
+
+- yêu cầu có từ hai cách hiểu hợp lý trở lên;
+- schema hoặc API thay đổi ownership của downstream module;
+- test legacy mâu thuẫn với canonical contract hiện tại;
+- cần sửa file ngoài scope;
+- phải chọn giữa nhiều policy hoặc architecture approach;
+- root cause chưa được xác nhận.

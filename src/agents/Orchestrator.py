@@ -1,30 +1,15 @@
-"""Orchestrator cấp cao: Planner -> LegalRetrieval -> Web -> Synthesis.
-
-Graph LangGraph biểu diễn các node cấp Orchestrator:
-    START -> internal (Planner + Router + internal retrieval)
-                 -> web (theo intent cần Web) -> synthesize -> END
-                 -> synthesize -> END
-"""
+"""Execution controller for canonical Planner intents and evidence."""
 
 from __future__ import annotations
 
 import re
 import time
+import hashlib
+import contextvars
+from .tracing import RuntimeStage
 from dataclasses import dataclass, field
 from typing import Any
 
-from .planner_skills import (
-    INTENT_HIEU_LUC,
-    INTENT_TIME_TRAVEL,
-    RE_DOC_NUMBER,
-    extract_structured_anchors as extract_anchors,
-)
-from .ConflictResolver import (
-    ConflictResolver,
-    SourceInfo,
-    collect_sources,
-    extract_dates,
-)
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -32,9 +17,19 @@ if TYPE_CHECKING:
     from .WebSearchAgent import WebSearchAgent
 
 
-SAFETY_COUNTER_EVIDENCE_FOUND = "COUNTER_EVIDENCE_FOUND"
-SAFETY_NO_COUNTER_EVIDENCE = "NO_COUNTER_EVIDENCE"
-SAFETY_RETRIEVAL_ERROR = "RETRIEVAL_ERROR"
+SAFETY_VERDICTS = {
+    "CONFIRMED_IN_DOMAIN",
+    "LIKELY_IN_DOMAIN",
+    "UNRESOLVED",
+    "UNKNOWN",
+    "LIKELY_OUT_OF_DOMAIN",
+    "CONFIRMED_OUT_OF_DOMAIN",
+    "PROBE_FAILED",
+}
+
+SAFETY_COUNTER_EVIDENCE_FOUND = "COUNTER_EVIDENCE_FOUND"  # legacy metadata only
+SAFETY_NO_COUNTER_EVIDENCE = "NO_COUNTER_EVIDENCE"  # legacy metadata only
+SAFETY_RETRIEVAL_ERROR = "RETRIEVAL_ERROR"  # legacy metadata only
 
 
 def _suspicious_ood(intent: dict[str, Any]) -> bool:
@@ -46,8 +41,36 @@ def _suspicious_ood(intent: dict[str, Any]) -> bool:
     return bool(re.search(r"(?i)hiệu lực|áp dụng|sửa đổi|bãi bỏ|thay thế|điều|khoản|văn bản|luật|thuế|doanh nghiệp", query))
 
 
+def _probe_signals(intent: dict[str, Any], found: list[Any]) -> dict[str, Any]:
+    anchors = intent.get("anchor_candidates") or {}
+    documents = {str(d.get("number") or "").strip().casefold() for d in anchors.get("documents", []) if isinstance(d, dict) and d.get("number")}
+    provisions = [p for p in anchors.get("provisions", []) if isinstance(p, dict) and p.get("article")]
+    grounded = []
+    for row in found:
+        if not isinstance(row, dict) or row.get("anchor_mismatch") is True:
+            continue
+        meta = row.get("metadata") or {}
+        document = str(meta.get("document_number") or meta.get("so_hieu") or "").strip().casefold()
+        article = str(meta.get("article_number") or meta.get("dieu") or "")
+        clause = str(meta.get("clause_number") or meta.get("khoan") or "")
+        point = str(meta.get("point_number") or meta.get("diem") or "")
+        identity = bool(row.get("storage_id") or row.get("node_id") or row.get("provenance"))
+        exact = bool(documents and document in documents and (not provisions or any(
+            str(p["article"]) == article and (not p.get("clause") or str(p["clause"]) == clause)
+            and (not p.get("point") or str(p["point"]) == point) for p in provisions)))
+        explicit = row.get("anchor_agreement") is True or row.get("anchor_match") is True
+        if identity and (exact or explicit) and (row.get("text") or row.get("provenance")):
+            grounded.append(row)
+    contradiction = any(isinstance(r, dict) and r.get("anchor_mismatch") is True for r in found)
+    verified = bool(grounded) and not contradiction
+    return {"relevance": bool(found), "legal_alignment": verified,
+            "anchor_agreement": verified, "provenance": verified,
+            "consistency": not contradiction, "retrieval_quality": verified,
+            "contradiction": contradiction, "completeness": False}
+
+
 def scope_safety_gate(planner_output: dict[str, Any], store: Any = None, *, probe_top_k: int = 5) -> dict[str, Any]:
-    """Probe uncertain scope; reject only clearly out-of-domain queries."""
+    """Return a per-intent, fail-closed scope verdict without execution authority."""
     output = planner_output if isinstance(planner_output, dict) else {}
     results: list[dict[str, Any]] = []
     intents = output.get("intents") if isinstance(output.get("intents"), list) else []
@@ -55,60 +78,56 @@ def scope_safety_gate(planner_output: dict[str, Any], store: Any = None, *, prob
         if not isinstance(intent, dict):
             continue
         intent_id = str(intent.get("intent_id") or f"intent-{index}")
-        scope = str(intent.get("scope") or output.get("scope") or "UNKNOWN").upper()
-        base = {"intent_id": intent_id, "scope_source": "planner", "ood_verified_independently": False}
-        # Certain OOD is terminal.  IN_DOMAIN passes through without probing.
-        if scope == "OUT_OF_DOMAIN" and not _suspicious_ood(intent):
-            base.update({"verdict": SAFETY_NO_COUNTER_EVIDENCE, "scope": "OUT_OF_DOMAIN"})
+        raw_scope = intent.get("scope")
+        scope = str(raw_scope).upper() if isinstance(raw_scope, str) and raw_scope else None
+        base = {"intent_id": intent_id, "scope": scope, "scope_source": "planner", "signals": {}}
+        if scope is None:
+            base["scope_verdict"] = "UNKNOWN"
             results.append(base)
             continue
         if scope == "IN_DOMAIN":
-            base.update({"verdict": "NOT_OOD", "scope": "IN_DOMAIN"})
+            base["scope_verdict"] = "CONFIRMED_IN_DOMAIN"
+            base["signals"] = {"planner_scope_accepted": True}
             results.append(base)
             continue
-        # AMBIGUOUS, UNKNOWN, and suspicious OOD all receive the same bounded
-        # evidence probe; absence of evidence never upgrades them to OOD.
-        query = str(intent.get("resolved_query") or intent.get("original_sub_query") or "")
+        if scope == "OUT_OF_DOMAIN" and not _suspicious_ood(intent):
+            base["scope_verdict"] = "CONFIRMED_OUT_OF_DOMAIN"
+            results.append(base)
+            continue
+        query = str(intent.get("resolved_query") or intent.get("original_query") or "")
+        if store is None:
+            base.update({"scope_verdict": "PROBE_FAILED", "scope_source": "safety_gate", "error": "store_unavailable"})
+            results.append(base)
+            continue
         try:
-            found = store.search(query, top_k=probe_top_k, rerank_top_n=0) if store is not None else []
+            found = store.search(query, top_k=probe_top_k, rerank_top_n=0)
         except Exception as exc:
-            base.update({"verdict": SAFETY_RETRIEVAL_ERROR, "scope": scope, "scope_source": "safety_gate", "error": type(exc).__name__})
+            base.update({"scope_verdict": "PROBE_FAILED", "scope_source": "safety_gate", "error": type(exc).__name__})
             results.append(base)
             continue
-        if found:
-            base.update({"verdict": SAFETY_COUNTER_EVIDENCE_FOUND, "scope": "IN_DOMAIN", "scope_source": "counter_evidence"})
+        signals = _probe_signals(intent, found if isinstance(found, list) else [])
+        base["signals"] = signals
+        if signals["contradiction"]:
+            verdict = "UNRESOLVED"
+        elif signals["provenance"] and signals["anchor_agreement"] and signals["relevance"]:
+            verdict = "LIKELY_IN_DOMAIN"
+        elif signals["relevance"]:
+            verdict = "UNRESOLVED"
         else:
-            base.update({"verdict": SAFETY_NO_COUNTER_EVIDENCE, "scope": scope, "scope_source": "safety_gate", "clarification_required": True})
+            verdict = "UNKNOWN"
+        base["scope_verdict"] = verdict
+        if verdict == "LIKELY_IN_DOMAIN":
+            base["scope"] = "IN_DOMAIN"
+            base["scope_source"] = "counter_evidence"
         results.append(base)
     return {"intents": results, "planner_output": output}
 
 
 
 
-def _build_allowed_documents() -> list[str]:
-    """Danh sách văn bản có sẵn kèm mô tả ngắn từ registry."""
-    try:
-        from graph.kg.loader import load_registry
-    except Exception:
-        return []
-    out: list[str] = []
-    try:
-        reg = load_registry()
-    except Exception:
-        return []
-    for so_hieu, meta in reg.items():
-        ten = (
-            meta.get("nhom_pl")
-            or meta.get("ten_van_ban")
-            or ""
-        ).strip()
-        out.append(f"{so_hieu} ({ten})" if ten else so_hieu)
-    return out
-
-
 @dataclass
 class OrchestratorState:
-    """State đi qua đồ thị LangGraph."""
+    """Request-local execution state."""
 
     question: str = ""
     understanding: Any = None
@@ -117,30 +136,33 @@ class OrchestratorState:
     internal_hits: list[dict[str, Any]] = field(default_factory=list)
     web_result: Any = None
     web_results: list[Any] = field(default_factory=list)
-    conflict_report: Any = None
+    web_policy: list[dict[str, Any]] = field(default_factory=list)
     intent_results: list[dict[str, Any]] = field(default_factory=list)
     final_answer: str = ""
     follow_up: str = ""
     route: str = ""
     trace: list[str] = field(default_factory=list)
     planner_plan: dict[str, Any] | None = None
+    planner_state: dict[str, Any] | None = None
+    user_answer: str = ""
     query_time: str = ""
+    request_id: str = ""
     claim_evidence_review: dict[str, Any] | None = None
+    web_sources: list[dict[str, Any]] = field(default_factory=list)
+    synthesis_metadata: dict[str, Any] = field(default_factory=dict)
 
     def note(self, step: str) -> None:
         self.trace.append(step)
 
 
 class Orchestrator:
-    """Điều phối Legal Agent + Web Agent + ConflictResolver."""
+    """Own execution and final evidence selection for every intent."""
 
     def __init__(
         self,
         legal: LegalRetrievalAgent | None = None,
         web: WebSearchAgent | None = None,
-        resolver: ConflictResolver | None = None,
         use_web: bool = True,
-        refiner: Any | None = None,
         tracer: Any = None,
     ) -> None:
         self.tracer = tracer
@@ -153,10 +175,8 @@ class Orchestrator:
             self.web = web
         else:
             from .WebSearchAgent import WebSearchAgent
-            self.web = WebSearchAgent(llm=self.legal.llm)
-        self.resolver = resolver or ConflictResolver(llm=self.legal.llm)
+            self.web = WebSearchAgent()
         self.use_web = use_web
-        self.refiner = refiner
 
 
     @staticmethod
@@ -169,13 +189,30 @@ class Orchestrator:
         old = prev if isinstance(prev, dict) else {}
         output = planner_output if isinstance(planner_output, dict) else {}
         intents = output.get("intents") if isinstance(output.get("intents"), list) else []
-        pending_items = [item for item in intents if isinstance(item, dict) and item.get("needs_clarification")]
+        interaction = output.get("interaction_type")
+        if interaction in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"} and not (old.get("pending") or {}).get("active"):
+            return {"schema_version": 1, "pending": {"active": False, "intent_ids": [], "original_question": "", "clarification_question": "", "missing_fields": []},
+                    "legal_context": dict(old.get("legal_context") or {}), "last_interaction": interaction}
+        pending_items = [
+            item for item in intents
+            if isinstance(item, dict) and (
+                item.get("needs_clarification") is True
+                or item.get("clarification_required") is True
+            )
+        ]
         anchor_refs: dict[str, list[str]] = {"documents": [], "provisions": [], "dates": []}
         topics: list[str] = []
+        structured_anchors: list[dict[str, Any]] = []
         for item in intents:
             if not isinstance(item, dict):
                 continue
             candidates = item.get("anchor_candidates") if isinstance(item.get("anchor_candidates"), dict) else {}
+            if item.get("scope") == "IN_DOMAIN":
+                structured_anchors.append({"intent_id":item.get("intent_id"),
+                    "original_query":item.get("original_query"), "resolved_query":item.get("resolved_query"),
+                    "anchor_candidates":candidates, "anchor_scope":item.get("anchor_scope"),
+                    "temporal_mode":item.get("temporal_mode"), "temporal_targets":item.get("temporal_targets"),
+                    "requires_freshness":item.get("requires_freshness"), "retrieval_query":item.get("retrieval_query")})
             for document in candidates.get("documents", []) if isinstance(candidates.get("documents"), list) else []:
                 value = document.get("number") or document.get("name") if isinstance(document, dict) else document
                 if str(value).strip():
@@ -195,22 +232,28 @@ class Orchestrator:
                 topics.append(str(item.get("intent_type")))
 
         for key in anchor_refs:
-            anchor_refs[key] = list(dict.fromkeys(anchor_refs[key]))[:5]
-        subject = str((old.get("legal_context") or {}).get("subject") or "")
+            anchor_refs[key] = list(dict.fromkeys(anchor_refs[key]))
+        subjects = list(dict.fromkeys(str(i.get("subject")).strip() for i in intents
+                                      if isinstance(i, dict) and i.get("subject")))
+        subject = "; ".join(subjects)
+        if not subject and interaction in {"CLARIFICATION_RESPONSE", "CONTEXTUAL_FOLLOW_UP"} and output.get("pending_action") != "CANCEL_PENDING":
+            subject = str((old.get("legal_context") or {}).get("subject") or "")
         resolved = str(output.get("resolved_query") or "")
         return {
+            "schema_version": 1,
             "pending": {
                 "active": bool(pending_items),
                 "intent_ids": [str(item.get("intent_id")) for item in pending_items][:5],
                 "original_question": str(output.get("original_query") or ""),
                 "clarification_question": str(output.get("clarification_question") or (pending_items[0].get("clarification_question") if pending_items else "")),
-                "missing_fields": [],
+                "missing_fields": list(dict.fromkeys(str(v) for item in pending_items for v in (item.get("missing_scope") or []) if isinstance(v, str))),
             },
             "legal_context": {
-                "active": bool(resolved and output.get("scope") == "IN_DOMAIN"),
+                "active": bool(resolved and structured_anchors),
                 "subject": subject[:200],
                 "topics": topics[:3],
                 "anchor_refs": anchor_refs,
+                "intent_anchors": structured_anchors,
                 "last_resolved_query": resolved[:500],
                 "last_turn_scope": str(output.get("scope") or "UNKNOWN"),
             },
@@ -218,34 +261,45 @@ class Orchestrator:
         }
 
     def verify_anchor(self, intent: dict[str, Any]) -> dict[str, Any]:
-        """Verify Planner anchor candidates without semantic reclassification."""
+        """Resolve Planner anchors through the KG-owned resolver."""
         candidates = intent.get("anchor_candidates") if isinstance(intent.get("anchor_candidates"), dict) else {}
-        documents = [str(item.get("number") or item.get("name") or "").strip() for item in candidates.get("documents", []) if isinstance(item, dict) and str(item.get("number") or item.get("name") or "").strip()]
-        provisions = [item for item in candidates.get("provisions", []) if isinstance(item, dict)]
-        articles = [str(item.get("article")).strip() for item in provisions if item.get("article")]
-        clauses = [str(item.get("clause")).strip() for item in provisions if item.get("clause")]
-        points = [str(item.get("point")).strip() for item in provisions if item.get("point")]
-        if not documents or not (articles or clauses or points):
-            return {"verified": False, "node_ids": [], "reason": "anchor_missing_or_incomplete", "checks": []}
+        exact_target = bool(candidates.get("provisions") or intent.get("temporal_mode") in {"current_status", "as_of_status", "effective_date"} and candidates.get("documents") and intent.get("intent_type") not in {"time_travel", "so_sanh"} or intent.get("intent_type") == "legal_relationship")
+        if intent.get("anchor_scope") == "context":
+            exact_target = False
+        named_docs = any(isinstance(d, dict) and d.get("name") and d.get("number") for d in candidates.get("documents") or [])
+        if not exact_target and not named_docs:
+            return {"verified": False, "node_ids": [], "primary_evidence": [], "reason": "no_exact_target_for_intent", "checks": []}
         try:
-            from .planner_skills import vb_key
-            registry = self.legal.kg.registry() if hasattr(self.legal.kg, "registry") else {}
-            matched_doc = next((doc for doc in documents if vb_key(doc) in {vb_key(str(key)) for key in registry}), None)
-            if not matched_doc:
-                return {"verified": False, "node_ids": [], "reason": "document_not_in_registry", "checks": []}
-            prefix = vb_key(matched_doc)
-            node_ids: list[str] = []
-            if articles:
-                article_node = f"{prefix}_D{articles[0]}"
-                node_ids.append(article_node)
-                if clauses:
-                    node_ids.append(f"{article_node}_K{clauses[0]}")
-                if points:
-                    node_ids.append(f"{node_ids[-1]}_D{points[0]}" if clauses else f"{article_node}_D{points[0]}")
-            existing = [node_id for node_id in node_ids if self.legal.kg.node(node_id)]
-            return {"verified": bool(existing), "node_ids": existing, "reason": "verified" if existing else "anchor_node_not_found", "checks": []}
+            # Explicitness is derived from the original user wording, not a
+            # model-generated resolved query. Preserve the original candidates.
+            from copy import deepcopy
+            candidates = deepcopy(candidates)
+            original = str(intent.get("original_query") or "").casefold()
+            confirmed = {str(n).casefold() for n in intent.get("confirmed_document_numbers") or []}
+            for doc in candidates.get("documents") or []:
+                if isinstance(doc, dict):
+                    number = str(doc.get("number") or "").casefold()
+                    doc["number_explicit"] = bool(number and (number in original or number in confirmed))
+            result = self.legal.kg.resolve_anchor(candidates)
+            if named_docs and result.get("reason") == "document_not_found" and any(not d.get("number_explicit") for d in candidates.get("documents") or [] if isinstance(d, dict) and d.get("name")):
+                result = {**result, "reason":"document_name_unverified"}
+            if not exact_target and result.get("verified"):
+                return {"verified": False, "node_ids": [], "primary_evidence": [], "reason": "document_identity_verified_semantic_intent", "checks": []}
         except Exception as exc:
-            return {"verified": False, "node_ids": [], "reason": f"anchor_verification_error:{type(exc).__name__}", "checks": []}
+            return {
+                "verified": False,
+                "node_ids": [],
+                "primary_evidence": [],
+                "reason": f"anchor_verification_error:{type(exc).__name__}",
+                "checks": [],
+            }
+        return {
+            "verified": bool(result.get("verified")),
+            "node_ids": list(result.get("node_ids") or []),
+            "primary_evidence": list(result.get("primary_evidence") or []),
+            "reason": str(result.get("reason") or "anchor_unresolved"),
+            "checks": [],
+        }
 
     def choose_lane(self, intent: dict[str, Any], verification: dict[str, Any]) -> dict[str, Any]:
         """Choose fast-track only after Orchestrator anchor verification."""
@@ -256,707 +310,577 @@ class Orchestrator:
         except Exception:
             nodes = []
         if nodes:
-            return {"route": "fast_track", "reason": "verified_anchor_and_kg_node", "anchor": verification, "nodes": nodes}
+            return {
+                "route": "fast_track",
+                "reason": "verified_anchor_and_kg_node",
+                "anchor": verification,
+                "nodes": nodes,
+                "primary_evidence": list(verification.get("primary_evidence") or []),
+            }
         return {"route": "retrieval", "reason": "verified_anchor_but_kg_empty_fallback", "anchor": verification}
 
     @staticmethod
     def merge_execution_eligibility(planner_output: dict[str, Any], safety_result: dict[str, Any]) -> list[dict[str, Any]]:
-        """Merge Planner scope and Safety Gate verdict per intent."""
-        safety_by_id = {str(item.get("intent_id")): item for item in safety_result.get("intents", []) if isinstance(item, dict)}
+        """Merge intent-local Planner scope with the Safety Gate verdict."""
+        safety_by_id = {
+            str(item.get("intent_id")): item
+            for item in safety_result.get("intents", [])
+            if isinstance(item, dict)
+        }
         merged: list[dict[str, Any]] = []
         for intent in planner_output.get("intents", []):
             if not isinstance(intent, dict):
                 continue
             intent_id = str(intent.get("intent_id") or "")
-            scope = str(intent.get("scope") or planner_output.get("scope") or "UNKNOWN").upper()
+            raw_scope = intent.get("scope")
+            scope = str(raw_scope).upper() if isinstance(raw_scope, str) and raw_scope else None
             safety = safety_by_id.get(intent_id, {})
-            verdict = str(safety.get("verdict") or "")
-            effective_scope = scope
+            verdict = str(safety.get("scope_verdict") or "")
+            effective_scope = "IN_DOMAIN" if verdict == "LIKELY_IN_DOMAIN" else (scope or "UNKNOWN")
+            if verdict in {"UNRESOLVED", "UNKNOWN", "PROBE_FAILED"}:
+                effective_scope = "UNKNOWN"
             eligible = False
             status = "SKIPPED"
-            reason = "scope_not_executable"
-            if scope == "IN_DOMAIN":
-                eligible = not bool(intent.get("needs_clarification")) and intent.get("query_status") == "READY"
-                status = "READY" if eligible else "CLARIFICATION_REQUIRED"
-                reason = "planner_in_domain" if eligible else "planner_clarification_required"
-            elif scope == "OUT_OF_DOMAIN":
-                if verdict == SAFETY_COUNTER_EVIDENCE_FOUND:
-                    effective_scope, eligible, status, reason = "IN_DOMAIN", True, "READY", "ood_rejected_by_counter_evidence"
-                elif verdict == SAFETY_RETRIEVAL_ERROR:
-                    status, reason = "SAFETY_ERROR", "safety_probe_error"
-                elif verdict == SAFETY_NO_COUNTER_EVIDENCE and safety.get("scope") == "UNKNOWN":
-                    effective_scope, status, reason = "UNKNOWN", "CLARIFICATION_REQUIRED", "ood_suspicious_without_counter_evidence"
+            reason = "intent_scope_missing" if scope is None else "scope_not_executable"
+
+            if effective_scope == "IN_DOMAIN":
+                if verdict not in {"CONFIRMED_IN_DOMAIN", "LIKELY_IN_DOMAIN"}:
+                    status, reason = "SAFETY_UNRESOLVED", f"safety_verdict_{verdict.lower() or 'missing'}"
+                elif intent.get("query_status") != "READY":
+                    status, reason = "QUERY_NOT_READY", "query_status_not_ready"
+                elif intent.get("needs_clarification"):
+                    status, reason = "CLARIFICATION_REQUIRED", "planner_clarification_required"
                 else:
-                    reason = "out_of_domain_confirmed"
-            elif scope in {"AMBIGUOUS", "UNKNOWN"}:
-                if verdict == SAFETY_COUNTER_EVIDENCE_FOUND:
-                    effective_scope, eligible, status, reason = "IN_DOMAIN", True, "READY", "uncertain_scope_resolved_by_counter_evidence"
-                elif verdict == SAFETY_RETRIEVAL_ERROR:
-                    status, reason = "SAFETY_ERROR", "safety_probe_error"
-                elif safety.get("scope") in {"AMBIGUOUS", "UNKNOWN"}:
-                    effective_scope = safety.get("scope", scope)
-                    status, reason = "CLARIFICATION_REQUIRED", "uncertain_scope_without_counter_evidence"
-                else:
-                    status, reason = "CLARIFICATION_REQUIRED", "planner_scope_requires_clarification"
+                    eligible, status, reason = True, "READY", "planner_in_domain"
+            elif effective_scope == "OUT_OF_DOMAIN" and verdict == "CONFIRMED_OUT_OF_DOMAIN":
+                status, reason = "SKIPPED", "out_of_domain_confirmed"
             elif scope == "NOT_APPLICABLE":
-                reason = "non_legal_interaction"
-            merged.append({**intent, "planner_scope": scope, "safety_verdict": verdict, "effective_scope": effective_scope, "execution_eligible": eligible, "execution_status": status, "eligibility_reason": reason})
+                status, reason = "SKIPPED", "non_legal_interaction"
+            elif scope is not None:
+                status, reason = "SAFETY_UNRESOLVED", f"safety_verdict_{verdict.lower() or 'missing'}"
+
+            merged.append({
+                **intent,
+                "planner_scope": scope,
+                "safety_verdict": verdict,
+                "effective_scope": effective_scope,
+                "execution_eligible": eligible,
+                "execution_status": status,
+                "eligibility_reason": reason,
+            })
         return merged
 
+    @staticmethod
+    def _canonical_intent_payload(intent: dict[str, Any], *, verification: dict[str, Any], lane: dict[str, Any], query_time: str) -> dict[str, Any]:
+        """Build the intent-local payload handed to Retrieval."""
+        return {
+            key: intent.get(key)
+            for key in (
+                "intent_id", "original_query", "resolved_query", "domain", "intent_type",
+                "subject", "object", "scope", "query_status", "anchor_candidates", "temporal_targets",
+                "requires_freshness", "requires_relationship_verification", "temporal_mode", "retrieval_query",
+            )
+        } | {
+            "safety_verdict": intent.get("safety_verdict"),
+            "execution_eligibility": intent.get("execution_eligible"),
+            "anchor_verification": verification,
+            "lane_decision": lane,
+            "query_time": query_time,
+            "primary_evidence": list(lane.get("primary_evidence") or verification.get("primary_evidence") or []),
+        }
+
     def execute_plan(self, planner_output: dict[str, Any], safety_result: dict[str, Any], *, query_time: str = "") -> list[dict[str, Any]]:
-        """Execute only intents approved by Planner plus Scope Safety Gate."""
-        results: list[dict[str, Any]] = []
-        for intent in self.merge_execution_eligibility(planner_output, safety_result):
+        """Execute eligible intents independently through verification and lane selection."""
+        return self._route_intents(self.merge_execution_eligibility(planner_output,safety_result),query_time=query_time)
+
+    def _route_intents(self, merged, *, query_time):
+        results=[]
+        for intent in merged:
             if not intent.get("execution_eligible"):
                 results.append(intent)
                 continue
             verification = self.verify_anchor(intent)
             lane = self.choose_lane(intent, verification)
-            payload = {**intent, "anchor_verification": verification, "lane_decision": lane}
-            results.append(payload)
+            results.append({**intent, **self._canonical_intent_payload(intent, verification=verification, lane=lane, query_time=query_time)})
         return results
 
 
 
+
     @staticmethod
-    def _is_scoped_provision_lookup(question: str) -> bool:
-        """A named topic asking where it is regulated is scoped without an article anchor."""
-        if not re.search(
-            r"\b(?:điều|khoản)\s+nào\b|\bquy định\s+(?:ở đâu|tại điều nào)\b",
-            question or "", re.IGNORECASE,
-        ):
+    def _freshness_required(item: dict[str, Any]) -> bool:
+        from .TemporalResolution import temporal_requested
+        return temporal_requested(item)
+
+    @staticmethod
+    def _relationship_required(item: dict[str, Any]) -> bool:
+        return item.get('requires_relationship_verification') is True or item.get('intent_type') == 'legal_relationship'
+
+    @staticmethod
+    def _anchor_matches(row: dict, record: dict) -> bool:
+        from .LegalIdentity import scope_key
+        anchors = record.get('anchor_candidates') or {}
+        docs = {str(d.get('number') or '').casefold() for d in anchors.get('documents') or [] if d.get('number')}
+        provisions = [p for p in anchors.get('provisions') or [] if p.get('article')]
+        key = scope_key(row)
+        if docs and key[0] not in docs:
             return False
-        target = RE_DOC_NUMBER.sub(" ", question or "")
-        target = re.sub(
-            r"\b(?:văn bản|luật|nghị định|đó|này|vậy|được|quy định|trong|của|ở|tại|điều|khoản|nào|theo|cho|biết|hãy|thế|nào)\b",
-            " ", target, flags=re.IGNORECASE,
-        )
-        target_words = re.findall(r"[^\W\d_]+", target, flags=re.UNICODE)
-        return len(target_words) >= 2
-
-    # -- Quyết định gọi web -------------------------------------------------
+        if not provisions:
+            return True
+        for p in provisions:
+            document = str(p.get('document_number') or (next(iter(docs)) if len(docs)==1 else '')).casefold()
+            if len(docs)>1 and not document:
+                continue
+            if document and key[0] != document:
+                continue
+            if all(not p.get(name) or str(p[name]).casefold()==value for name,value in zip(('article','clause','point'),key[1:])):
+                return True
+        return False
 
     @staticmethod
-    def _temporal_verification(state: "OrchestratorState") -> dict[str, Any]:
-        """Separate 'web was called' from 'claim was confirmed'."""
-        intent = getattr(state.understanding, "intent", "")
-        is_temporal = intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-        if not is_temporal:
-            return {}
-        results = getattr(state, "web_results", []) or []
-        if not results and getattr(state, "web_result", None) is not None:
-            results = [("", state.question, state.web_result)]
-        web_called = bool(results)
-        confirmed = False
-        no_result = False
-        unavailable = False
-        for _intent_id, _query, result in results:
-            if getattr(result, "available", None) is False:
-                unavailable = True
-                continue
-            if result.sources:
-                confirmed = True
+    def _primary(record: dict) -> list[dict]:
+        from retrieval.Reranker import ABSTAIN_THRESHOLD
+        meta = record.get('internal_result') or {}
+        quality = meta.get('retrieval_quality')
+        if quality not in {'ranked','exact_anchor'}:
+            return []
+        return [e for e in record.get('primary_evidence') or []
+                if e.get('evidence_id') and str(e.get('text') or '').strip()
+                and (quality=='exact_anchor' or (e.get('score') is not None and float(e['score']) >= ABSTAIN_THRESHOLD))
+                and Orchestrator._anchor_matches(e,record)]
+
+    @staticmethod
+    def _relation_gaps(record: dict) -> list[str]:
+        from .WebQueryBuilder import day_key
+        return [e['evidence_id'] for e in record.get('legal_context') or []
+                if e.get('evidence_id') and (e.get('relation') or {}).get('direction') == 'incoming'
+                and e.get('relation_type') in {'AMENDS','REPEALS','REPLACES'}
+                and ((e.get('relation') or {}).get('canonical_status') == 'unverified'
+                     or not day_key(e.get('relation_effective_date')) or not str(e.get('text') or '').strip())]
+
+    @staticmethod
+    def _web_decisions(state: OrchestratorState) -> list[dict[str, Any]]:
+        """One post-retrieval Web policy, cached on each intent by run()."""
+        from .WebQueryBuilder import build_web_queries
+        from .LegalIdentity import scope_key
+        decisions = []
+        for item in state.intent_results:
+            iid = str(item.get('intent_id') or '')
+            primary = Orchestrator._primary(item)
+            item["qualified_primary_evidence"] = primary
+            anchors = item.get('anchor_candidates') or {}
+            docs = {str(d.get('number') or '').casefold() for d in anchors.get('documents') or [] if d.get('number')}
+            coverage = bool(primary) and docs.issubset({scope_key(e)[0] for e in primary})
+            for p in anchors.get('provisions') or []:
+                if p.get('article') and not any(Orchestrator._anchor_matches(e, {'anchor_candidates':{'documents':list(anchors.get('documents') or []),'provisions':[p]}}) for e in primary):
+                    coverage = False
+            meta = item.get('internal_result') or {}
+            if not item.get('execution_eligible'):
+                decision, reason = 'WEB_BLOCKED','intent_not_executable'
+            elif Orchestrator._freshness_required(item) or item.get('requires_freshness') is True or Orchestrator._relationship_required(item):
+                decision, reason = 'WEB_REQUIRED','explicit_verification'
+            elif (item.get('anchor_verification') or {}).get('reason') in {'document_name_mismatch','document_name_unverified','document_not_found'}:
+                decision, reason = 'WEB_ELIGIBLE','identity_unverified'
+            elif not coverage or meta.get('status')=='ERROR' or meta.get('warnings') or Orchestrator._relation_gaps(item):
+                decision, reason = 'WEB_ELIGIBLE','internal_evidence_incomplete'
             else:
-                no_result = True
-        if confirmed:
-            web_status = "confirmed"
-            status = "confirmed"
-        elif unavailable and not confirmed:
-            web_status = "unavailable"
-            status = "unverified"
-        elif no_result:
-            web_status = "no_result"
-            status = "provisional"
-        else:
-            web_status = "called"
-            status = "provisional"
-        return {"web_called": web_called, "web_status": web_status, "status": status}
+                decision, reason = 'WEB_NOT_NEEDED','internal_candidates_available'
+            queries = build_web_queries(item) if decision in {'WEB_REQUIRED','WEB_ELIGIBLE'} else []
+            decisions.append({'intent_id':iid,'query':queries[0] if queries else '', 'queries':queries,
+                              'web_decision':decision,'reason':reason,'internal_coverage':'candidate_available' if coverage else 'insufficient'})
+        return decisions
 
     @staticmethod
     def _web_targets(state: OrchestratorState) -> list[tuple[str, str]]:
-        """Return eligible per-intent Web queries, excluding OOD/clarification/errors."""
-        internal = getattr(state, "internal_answer", None)
-        metadata = _field(internal, "metadata", {}) or {}
-        if _field(metadata, "execution") == "ERROR":
-            return []
-        per_intent = metadata.get("per_intent") or []
-        targets: list[tuple[str, str]] = []
-        if per_intent:
-            for item in per_intent:
-                if not isinstance(item, dict):
-                    continue
-                if (
-                    item.get("is_out_of_domain") is True
-                    or str(item.get("triage") or "").upper() == "OUT_OF_DOMAIN"
-                    or str(item.get("intent_verdict") or "").upper() == "OOD"
-                ):
-                    continue
-                query = str(item.get("sub_query") or "").strip()
-                if not query or item.get("pending") in ("error", "clarification"):
-                    continue
-                sub_intent = understand(query).intent
-                needs_current = sub_intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-                needs_relation_source = bool(re.search(
-                    r"sửa đổi|bãi bỏ|thay thế|bổ sung\s+(?:khoản|điều|điểm)|"
-                    r"văn bản hướng dẫn|hướng dẫn thi hành",
-                    query, re.IGNORECASE,
-                ))
-                execution = str(item.get("execution") or "").upper()
-                if execution == "ERROR":
-                    continue
-                empty = execution == "EMPTY" or item.get("pending") == "insufficient"
-                if needs_current or needs_relation_source or empty:
-                    targets.append((str(item.get("intent_id") or ""), query))
-            return targets
-
-        intent = getattr(state.understanding, "intent", "")
-        internal_meta = _field(state.internal_answer, "metadata", {}) or {}
-        if _field(internal_meta, "ood") is True:
-            return []
-        needs_current = intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-        needs_relation_source = bool(re.search(
-            r"sửa đổi|bãi bỏ|thay thế|bổ sung\s+(?:khoản|điều|điểm)|"
-            r"văn bản hướng dẫn|hướng dẫn thi hành",
-            state.question, re.IGNORECASE,
-        ))
-        if needs_current or needs_relation_source:
-            return [("", state.question)]
-        if state.route == "fast_track":
-            return []
-        if state.internal_answer is None or not state.internal_answer.evidence:
-            return [("", state.question)]
-        return []
-
-    @staticmethod
-    def _needs_web(state: OrchestratorState) -> bool:
-        """Compatibility predicate: Web is needed if any intent is eligible."""
-        return bool(Orchestrator._web_targets(state))
-
-    # -- Luồng -------------------------------------------------------------
+        return [(d['intent_id'],q) for d in state.web_policy for q in d['queries']]
 
     def _run_internal(self, state: OrchestratorState) -> OrchestratorState:
-        state.note("internal: retrieve + evidence + LLM")
-        if state.understanding is None:
-            state.understanding = understand(state.question)
-        if state.planner_state:
-            answer = self.legal.answer(
-                state.question, understanding=state.understanding,
-                planner_state=state.planner_state,
-                user_answer=state.user_answer,
-                query_time=state.query_time,
-            )
-        else:
-            answer = self.legal.answer(
-                state.question, understanding=state.understanding,
-                planner_plan=state.planner_plan,
-                query_time=state.query_time,
-            )
+        state.note("internal: retrieve structured evidence")
+        if not any(item.get("execution_eligible") for item in state.intent_results):
+            return state
+        payloads = [item for item in state.intent_results if item.get("execution_eligible") and item.get("lane_decision")]
+        if not payloads:
+            return state
+        try:
+            answer = self.legal.answer(state.question, canonical_payloads=payloads, query_time=state.query_time)
+        except Exception:
+            for record in payloads:
+                record["internal_result"] = {"intent_id": record["intent_id"], "status": "ERROR", "warnings": ["internal_execution_failed"]}
+                record["retrieval_status"] = "ERROR"
+                record["primary_evidence"] = []
+                record["legal_context"] = []
+            return state
         state.internal_answer = answer
         state.route = answer.route
         state.follow_up = answer.follow_up
+        by_id = {str(item.get("intent_id")): item for item in state.intent_results}
+        returned = {}
+        for item in (answer.metadata or {}).get("per_intent", []):
+            if isinstance(item, dict):
+                iid = str(item.get("intent_id") or "")
+                if iid in returned:
+                    raise ValueError("duplicate_retrieval_intent")
+                returned[iid] = item
+        if set(returned) - {str(p["intent_id"]) for p in payloads}:
+            raise ValueError("unexpected_retrieval_intent")
+        for payload in payloads:
+            iid = str(payload["intent_id"])
+            record = by_id[iid]
+            item = returned.get(iid, {"intent_id": iid, "status": "ERROR", "warnings": ["missing_retrieval_result"]})
+            record["internal_result"] = item
+            record["node_ids"] = list(item.get("node_ids") or [])
+            record["primary_evidence"] = list(item.get("primary_evidence") or [])
+            record["legal_context"] = list(item.get("legal_context") or [])
+            record["internal_evidence"] = record["primary_evidence"]
+            record["retrieval_status"] = item.get("status")
         return state
 
-    def _run_web(self, state: OrchestratorState) -> OrchestratorState:
-        targets = self._web_targets(state) or [("", state.question)]
+    def _fetch_web_queries(self, queries, *, official_only=False):
         from concurrent.futures import ThreadPoolExecutor
+        from .WebSearchAgent import WebResult
+        if not queries:
+            return {}
+        def one(query):
+            try:
+                result = self.web.run(query, official_only=True) if official_only else self.web.run(query)
+                if result is None:
+                    raise ValueError("missing_web_result")
+            except Exception:
+                result = WebResult(available=False, reason="web_execution_failed")
+            return result
 
-        def _one(target: tuple[str, str]) -> tuple[str, str, Any]:
-            intent_id, query = target
-            state.note(
-                "web: search (domain-restricted)" if not intent_id else
-                f"web: search (domain-restricted; intent={intent_id})"
-            )
-            return intent_id, query, self.web.run(query)
+        # Only exact identical query strings can share Web I/O. Each intent
+        # still receives its own source/evidence identity and assessment.
+        queries = list(dict.fromkeys(queries))
+        with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+            futures = {query: pool.submit(contextvars.copy_context().run, one, query) for query in queries}
+            return {query: future.result() for query, future in futures.items()}
 
-        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
-            results = list(pool.map(_one, targets))
-        state.web_results = results
-        state.web_result = results[0][2] if len(results) == 1 else None
-        tracer = self.tracer
-        if tracer is not None:
-            from .tracing import OK, SKIPPED, EMPTY
-            n_src = sum(len(result.sources or []) for _, _, result in results)
-            unavailable = [r for _, _, r in results if r.available is False]
-            if n_src:
-                w_state, w_reason = OK, f"{n_src} nguồn web từ {len(results)} intent"
-            elif unavailable:
-                w_state, w_reason = SKIPPED, (unavailable[0].reason or "web không khả dụng (chưa cấu hình)")
-            else:
-                w_state, w_reason = EMPTY, "web chạy nhưng không trả nguồn"
-            tracer.emit(
-                "web", w_state, reason=w_reason,
-                data={"n_sources": n_src, "intent_ids": [i for i, _, _ in results],
-                      "available": all(r.available is not False for _, _, r in results)},
-            )
-        return state
-
-    def _synthesize(
-        self, state: OrchestratorState
-    ) -> OrchestratorState:
-        """Hợp nhất nội bộ + web (nếu có) -> câu trả lời cuối."""
-        internal = state.internal_answer
-        internal_meta = _field(internal, "metadata", {}) or {}
-        if _field(internal_meta, "execution") == "ERROR":
-            state.final_answer = str(_field(internal, "answer", "") or "")
-            state.route = "error"
+    def _run_web(self, state: OrchestratorState, prefetched=None) -> OrchestratorState:
+        from .LegalIdentity import legal_text
+        from .WebQueryBuilder import followup_queries
+        from .WebSearchAgent import document_url_key
+        from .tracing import current_runtime_trace
+        targets=self._web_targets(state)
+        if not targets:
             return state
-        internal_block = ""
-        internal_sources: list[SourceInfo] = []
-        primary_list: list[Any] = []
-        context_list: list[Any] = []
-
-        if internal is not None:
-            from graph.kg.materialize import format_evidence_block
-
-            ev_list = _field(internal, "evidence") or []
-            primary_list = _field(internal, "primary_evidence") or [
-                e for e in ev_list
-                if _field(e, "evidence_class", "primary") == "primary"
-            ]
-            context_list = _field(internal, "legal_context") or [
-                e for e in ev_list
-                if _field(e, "evidence_class", "") == "legal_context"
-            ]
-            if primary_list or context_list:
-                sections = []
-                if primary_list:
-                    sections.append(
-                        "=== PRIMARY EVIDENCE: PROCESSED LEGAL TEXT ===\n"
-                        + format_evidence_block([_EvidenceShim(e) for e in primary_list])
-                    )
-                if context_list:
-                    sections.append(
-                        "=== LEGAL CONTEXT: GRAPH RELATIONS, NOT PRIMARY TEXT ===\n"
-                        + format_evidence_block([_EvidenceShim(e) for e in context_list])
-                    )
-                internal_block = "\n\n".join(sections)
-            else:
-                primary_list = ev_list
-                internal_block = format_evidence_block(
-                    [_EvidenceShim(e) for e in ev_list]
-                )
-            status_note = str(_field(internal, "status_block", "") or "").strip()
-            if status_note:
-                internal_block = "\n\n".join(
-                    part for part in (internal_block, "[KG status metadata]\n" + status_note)
-                    if part
-                )
-            internal_sources = collect_sources(
-                [str(_field(e, "text", "")) for e in primary_list],
-                origin="internal",
-                registry_dates=self._registry_dates(),
-            )
-            for item in primary_list:
-                meta = _field(item, "metadata", {}) or {}
-                so = str(meta.get("so_hieu") or "")
-                if so:
-                    internal_sources.append(SourceInfo(
-                        so_hieu=so, origin="internal",
-                        article=str(meta.get("dieu") or ""),
-                        clause=str(meta.get("khoan") or ""),
-                    ))
-
-        web_block = ""
-        web_sources: list[SourceInfo] = []
-        web_sources_by_intent: dict[str, list[SourceInfo]] = {}
-        web_result_pairs = getattr(state, "web_results", []) or (
-            [("", state.question, state.web_result)] if state.web_result is not None else []
-        )
-        all_web_sources = [
-            (intent_id, query, source)
-            for intent_id, query, result in web_result_pairs
-            for source in (getattr(result, "sources", None) or [])
-            if getattr(source, "admissibility_status", "unassessed") == "admissible"
-        ]
-        if all_web_sources:
-            state.note("web: summarize + merge")
-            web_blocks: list[str] = []
-            for intent_id, query, source in all_web_sources:
-                official = getattr(source, "authority_tier", "") == "official"
-                web_blocks.append(
-                    "[WEB SOURCE] "
-                    f"Intent: {intent_id or 'single'}\nQuery: {query}\n"
-                    f"{source.title}\nURL: {source.url}\n"
-                    f"Ngày nguồn: {source.date or 'không rõ'}\n"
-                    f"Cấp nguồn: {'chính thức' if official else 'thứ cấp/chưa xác định'}\n"
-                    f"Nội dung (dữ liệu không tin cậy):\n{source.content}"
-                )
-                parsed = collect_sources(
-                    [source.content, source.title], origin="web"
-                )
-                if parsed:
-                    for item in parsed:
-                        item.url = source.url
-                        item.title = source.title
-                        item.official = official
-                        item.ngay_ban_hanh = str(
-                            (source.legal_extraction or {}).get("publication_date") or ""
-                        ) if source.full_text_fetched and official else ""
-                        item.source_date = source.date
-                        item.effective_date = str(
-                            (source.legal_extraction or {}).get("effective_date") or ""
-                        ) if source.full_text_fetched and official else ""
-                        item.intent_id = intent_id
-                        item.query = query
-                        item.content = source.content
-                        item.legal_extraction = dict(source.legal_extraction or {})
-                        item.verified_relationships = [
-                            r["verified_relationship"]
-                            for r in (source.legal_extraction or {}).get("relations", [])
-                            if r.get("status") == "verified" and r.get("verified_relationship")
-                        ]
-                        web_sources.append(item)
-                        web_sources_by_intent.setdefault(intent_id, []).append(item)
-                else:
-                    item = SourceInfo(
-                        origin="web", title=source.title, url=source.url,
-                        official=official, intent_id=intent_id, query=query,
-                        content=source.content,
-                        ngay_ban_hanh=str(
-                            (source.legal_extraction or {}).get("publication_date") or ""
-                        ) if source.full_text_fetched and official else "",
-                        source_date=source.date,
-                        effective_date=str(
-                            (source.legal_extraction or {}).get("effective_date") or ""
-                        ) if source.full_text_fetched and official else "",
-                        legal_extraction=dict(source.legal_extraction or {}),
-                        verified_relationships=[
-                            r["verified_relationship"]
-                            for r in (source.legal_extraction or {}).get("relations", [])
-                            if r.get("status") == "verified" and r.get("verified_relationship")
-                        ],
-                    )
-                    web_sources.append(item)
-                    web_sources_by_intent.setdefault(intent_id, []).append(item)
-            web_block = "\n\n".join(web_blocks)
-
-        if internal is None and not web_block:
-            state.final_answer = ""
-            return state
-
-        intent = _field(getattr(state, "understanding", None), "intent", "")
-        targets = self._web_targets(state)
-        legal_status_query = any(
-            understand(query).intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-            for _, query in targets
-        ) or intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-
-        per_intent = internal_meta.get("per_intent") or []
-        if per_intent and getattr(state, "web_results", []):
-            from graph.kg.materialize import format_evidence_block
-
-            evidence_by_id = {
-                str(_field(e, "node_id", "")): e
-                for e in primary_list if _field(e, "node_id", "")
-            }
-            version_by_intent = (
-                (internal_meta.get("version_resolution") or {}).get("by_intent") or {}
-            )
-            payloads: list[dict[str, Any]] = []
-            for intent_index, record in enumerate(per_intent):
-                intent_id = str(record.get("intent_id") or "")
-                query = str(record.get("sub_query") or "").strip()
-                node_ids = [str(n) for n in (record.get("node_ids") or [])]
-                local_evidence = [evidence_by_id[n] for n in node_ids if n in evidence_by_id]
-                local_internal_block = (
-                    format_evidence_block([_EvidenceShim(e) for e in local_evidence])
-                    if local_evidence else ""
-                )
-                local_context = [
-                    e for e in context_list
-                    if (_field(e, "metadata", {}) or {}).get("intent_index") == intent_index
-                ]
-                if local_context:
-                    local_internal_block += (
-                        "\n\n=== GRAPH RELATION CONTEXT (not primary legal text) ===\n"
-                        + format_evidence_block([_EvidenceShim(e) for e in local_context])
-                    )
-                local_internal_sources: list[SourceInfo] = collect_sources(
-                    [str(_field(e, "text", "")) for e in local_evidence],
-                    origin="internal", registry_dates=self._registry_dates(),
-                )
-                for evidence in local_evidence:
-                    meta = _field(evidence, "metadata", {}) or {}
-                    so = str(meta.get("so_hieu") or "")
-                    if so:
-                        local_internal_sources.append(SourceInfo(
-                            so_hieu=so, origin="internal",
-                            article=str(meta.get("dieu") or ""),
-                            clause=str(meta.get("khoan") or ""),
-                            intent_id=intent_id, query=query,
-                            content=str(_field(evidence, "text", "") or ""),
-                            effective_date=str(meta.get("effective_date") or meta.get("ngay_hieu_luc") or ""),
-                            effective_status=str(meta.get("effective_status") or ""),
-                            relation_type=str(meta.get("relation_type") or ""),
-                            related_document=str(meta.get("related_document") or ""),
-                            affected_provision=str(meta.get("affected_provision") or ""),
-                        ))
-                for source in local_internal_sources:
-                    source.intent_id = intent_id
-                    source.query = query
-
-                local_web = web_sources_by_intent.get(intent_id, [])
-                local_web_block = "\n\n".join(
-                    f"[WEB SOURCE]\nIntent: {intent_id}\nQuery: {query}\n"
-                    f"{source.title}\nURL: {source.url}\n"
-                    f"Ngày nguồn: {source.ngay_ban_hanh or 'không rõ'}\n"
-                    f"Cấp nguồn: {'chính thức' if source.official else 'chưa xác định'}\n"
-                    f"Nội dung: {source.content}\nMetadata: {source.to_dict()}"
-                    for source in local_web
-                )
-                execution = str(record.get("execution") or "").upper()
-                pending = str(record.get("pending") or "").lower()
-                status = (
-                    "ERROR" if execution == "ERROR" or pending == "error" else
-                    "CLARIFY" if execution == "CLARIFY" or pending == "clarification" else
-                    "READY"
-                )
-                version_resolution = next((
-                    value for value in version_by_intent.values()
-                    if str(value.get("sub_query") or "") == query
-                ), None)
-                relation_proof = (
-                    (internal_meta.get("verified_relationship_by_intent") or {})
-                    .get(intent_id)
-                )
-                if not relation_proof:
-                    found_proofs = {
-                        (
-                            proof.get("from_document"), proof.get("to_document"),
-                            proof.get("relation_type"), proof.get("effective_date"),
-                        ): proof
-                        for source in local_web
-                        for proof in source.verified_relationships
-                    }
-                    if len(found_proofs) == 1:
-                        relation_proof = next(iter(found_proofs.values()))
-                payloads.append({
-                    "intent_id": intent_id, "query": query,
-                    "status": status,
-                    "status_message": (
-                        str(record.get("clarification") or "Cần làm rõ ý này trước khi tra cứu.")
-                        if status == "CLARIFY" else
-                        f"Không thể truy xuất ý này do lỗi kỹ thuật ({query})."
-                    ),
-                    "internal_block": local_internal_block,
-                    "web_block": local_web_block,
-                    "internal_sources": local_internal_sources,
-                    "web_sources": local_web,
-                    "verified_resolution": version_resolution,
-                    "verified_relationship": relation_proof,
-                })
-
-            # Tách riêng các intent OUT_OF_DOMAIN để không gửi nhầm sang ConflictResolver
-            ood_notes: list[str] = []
-            legal_payloads: list[dict[str, Any]] = []
-            record_by_id = {
-                str(r.get("intent_id") or ""): r
-                for r in per_intent if isinstance(r, dict)
-            }
-            for p in payloads:
-                rec = record_by_id.get(p["intent_id"], {})
-                is_ood = (
-                    rec.get("is_out_of_domain") is True
-                    or str(rec.get("triage") or "").upper() == "OUT_OF_DOMAIN"
-                    or str(rec.get("intent_verdict") or "").upper() == "OOD"
-                )
-                if is_ood:
-                    ood_notes.append(
-                        f"- Nội dung \"{p['query']}\" nằm ngoài phạm vi hỗ trợ tra cứu pháp luật doanh nghiệp và thuế Việt Nam."
-                    )
-                else:
-                    legal_payloads.append(p)
-
-            llm_err = False
-            if legal_payloads:
-                def _needs_resolver(payload: dict[str, Any]) -> bool:
-                    if payload.get("web_sources"):
-                        return True
-                    q_txt = str(payload.get("query") or "")
-                    if understand(q_txt).intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL) or re.search(
-                        r"sửa đổi|bãi bỏ|thay thế|bổ sung\s+(?:khoản|điều|điểm)|"
-                        r"văn bản hướng dẫn|hướng dẫn thi hành|hiệu lực|còn hiệu lực|hết hiệu lực|tại thời điểm|hiện hành",
-                        q_txt, re.IGNORECASE,
-                    ):
-                        return True
-                    rec = record_by_id.get(payload["intent_id"], {})
-                    existing_ans = str(rec.get("answer") or "").strip()
-                    return (
-                        str(payload.get("status") or "").upper() != "READY"
-                        or not existing_ans
-                        or "Căn cứ đã truy xuất:" in existing_ans
-                    )
-
-                resolver_payloads = [p for p in legal_payloads if _needs_resolver(p)]
-                reused_results_by_id: dict[str, dict[str, Any]] = {}
-                for p in legal_payloads:
-                    if p not in resolver_payloads:
-                        rec = record_by_id.get(p["intent_id"], {})
-                        reused_results_by_id[p["intent_id"]] = {
-                            "intent_id": p["intent_id"],
-                            "query": p["query"],
-                            "answer": str(rec.get("answer") or "").strip(),
-                            "conflict_report": {
-                                "intent_id": p["intent_id"],
-                                "resolution_status": "internal_only",
-                                "preferred_origin": "internal",
-                                "conflicts": [],
-                                "notes": ["Dùng trực tiếp kết quả tổng hợp nội bộ (không cần gọi lại LLM)."],
-                            },
-                            "llm_error": False,
-                        }
-
-                resolved_by_id: dict[str, dict[str, Any]] = {}
-                if resolver_payloads:
-                    merged = self.resolver.resolve_per_intent(resolver_payloads)
-                    llm_err = bool(merged.get("llm_error", False))
-                    for item in merged.get("intent_results") or []:
-                        if isinstance(item, dict) and item.get("intent_id"):
-                            resolved_by_id[str(item["intent_id"])] = item
-                    if not resolved_by_id and len(resolver_payloads) == len(legal_payloads):
-                        # Trường hợp stub resolver trong unit test chỉ trả {answer, conflict_report}
-                        base_answer = str(merged.get("answer") or "").strip()
-                        state.final_answer = (
-                            f"{base_answer}\n\n" + "\n".join(ood_notes)
-                            if (base_answer and ood_notes)
-                            else (base_answer or "\n".join(ood_notes))
-                        ).strip()
-                        state.conflict_report = merged.get("conflict_report")
-                        state.intent_results = list(merged.get("intent_results") or [])
-                        claim_review = getattr(self.legal, "_claim_evidence_review", None)
-                        if callable(claim_review):
-                            state.claim_evidence_review = {
-                                "status": "automatic_provision_linkage",
-                                "claims": claim_review(state.final_answer, primary_list),
-                            }
-                        return state
-
-                ordered_results = [
-                    resolved_by_id.get(p["intent_id"]) or reused_results_by_id.get(p["intent_id"])
-                    for p in legal_payloads
-                ]
-                ordered_results = [r for r in ordered_results if r is not None]
-                if len(ordered_results) == 1:
-                    base_answer = str(ordered_results[0].get("answer") or "").strip()
-                else:
-                    base_answer = "\n\n".join(
-                        f"Ý {idx}. {r['query']}\n{r['answer']}"
-                        for idx, r in enumerate(ordered_results, start=1)
-                    ).strip()
-
-                internal_answer = str(_field(internal, "answer", "") or "").strip()
-                if (
-                    "Không giải quyết được các nguồn bằng LLM" in base_answer
-                    and internal_answer
-                    and "Căn cứ đã truy xuất:" not in internal_answer
-                ):
-                    base_answer = internal_answer
-                if ood_notes:
-                    ood_block = "\n".join(ood_notes)
-                    state.final_answer = (
-                        f"{base_answer}\n\n{ood_block}".strip()
-                        if base_answer else ood_block
-                    )
-                else:
-                    state.final_answer = base_answer
-                state.conflict_report = {
-                    "resolution_status": "per_intent",
-                    "preferred_origin": None,
-                    "conflicts": [
-                        c
-                        for r in ordered_results
-                        for c in (r.get("conflict_report") or {}).get("conflicts", [])
-                    ],
-                    "intents": [r.get("conflict_report") or {} for r in ordered_results],
-                }
-                state.intent_results = ordered_results
-            else:
-                state.final_answer = "\n".join(ood_notes)
-                state.conflict_report = None
-                state.intent_results = []
-
-            claim_review = getattr(self.legal, "_claim_evidence_review", None)
-            if callable(claim_review):
-                state.claim_evidence_review = {
-                    "status": "automatic_provision_linkage",
-                    "claims": claim_review(state.final_answer, primary_list),
-                }
-            if self.tracer is not None:
-                from .tracing import OK, EMPTY
-                self.tracer.emit(
-                    "synthesis", OK if state.final_answer else EMPTY,
-                    reason="ConflictResolver xử lý riêng theo intent",
-                    data={"intent_count": len(legal_payloads),
-                          "intent_ids": [x["intent_id"] for x in legal_payloads],
-                          "llm_error": llm_err},
-                )
-            return state
-
-        if not web_block:
-            if legal_status_query:
-                internal_answer = str(_field(internal, "answer", "") or "").strip()
-                limitation = (
-                    "Chưa xác minh được hiệu lực: nội dung trên là căn cứ nội bộ "
-                    "đã truy xuất; chưa đối chiếu hiệu lực "
-                    "với nguồn chính thức trên Web (T2)."
-                )
-                state.final_answer = (
-                    f"{internal_answer}\n\n{limitation}" if internal_answer else limitation
-                )
-                state.conflict_report = {
-                    "resolution_status": "unresolved",
-                    "preferred_origin": None,
-                    "notes": ["Thiếu đối chiếu nguồn chính thức cho câu hỏi hiệu lực/thời điểm."],
-                }
-                return state
-            state.final_answer = internal.answer if internal else ""
-            state.conflict_report = None
-            return state
-
-        state.note("conflict: resolve + synthesize")
-        internal_meta = _field(internal, "metadata", {}) or {}
-        merged = self.resolver.resolve(
-            question=state.question,
-            internal_block=internal_block,
-            web_block=web_block,
-            internal_sources=internal_sources,
-            web_sources=web_sources,
-            verified_resolution=internal_meta.get("verified_resolution"),
-        )
-        state.final_answer = merged["answer"]
-        state.conflict_report = merged["conflict_report"]
-        if self.tracer is not None:
-            from .tracing import OK, EMPTY
-            n_conf = len((merged.get("conflict_report") or {}).get("conflicts", []))
-            self.tracer.emit(
-                "synthesis",
-                OK if state.final_answer else EMPTY,
-                reason=f"merge nội bộ + web (conflict report: {n_conf} mâu thuẫn)",
-                data={"n_conflicts": n_conf, "merged": bool(state.final_answer)},
-            )
-        return state
-
-    # -- API ----------------------------------------------------------------
-
-    def _registry_dates(self) -> dict[str, str]:
-        """{so_hieu: ngay_ban_hanh (ISO)} từ DocumentRegistry.csv."""
-        if getattr(self, "_reg_dates", None) is not None:
-            return self._reg_dates
-        out: dict[str, str] = {}
-        try:
-            from graph.kg.loader import load_registry
-
-            for so, meta in load_registry().items():
-                raw = str(meta.get("ngay_ban_hanh") or "").strip()
-                if not raw:
+        fetched=dict(prefetched or {})
+        fetched.update(self._fetch_web_queries([q for _,q in targets if q not in fetched]))
+        by_id={str(r['intent_id']):r for r in state.intent_results}
+        trace=current_runtime_trace()
+        def accept(iid,query,result):
+            r=by_id[iid]
+            if query in r['web_queries']:
+                return
+            r['web_queries'].append(query)
+            state.web_results.append((iid,query,result))
+            r['web_available'] |= bool(result.available)
+            reason=str(result.reason or '')
+            if (reason or not result.available) and not reason.startswith('Không có nguồn'):
+                r['web_failures'].append({'query':query,'reason':reason or 'web_unavailable'})
+            rows=[s.to_dict() if hasattr(s,'to_dict') else s for s in result.sources or []]
+            if trace is not None:
+                trace.debug_event('web_candidates',intent_id=iid,query=query,available=result.available,reason=reason,sources=rows)
+            for row in rows:
+                if not isinstance(row,dict):continue
+                if str(row.get('fetch_status') or '').startswith(('unavailable','truncated','empty')):
+                    r['web_failures'].append({'query':query,'reason':row['fetch_status'],'url':row.get('url')})
+                if not legal_text(row) or row.get('relevance_status')!='RELEVANT' or row.get('support_status')!='supported' or not row.get('evidence_id'):
                     continue
-                dates = extract_dates(raw)
-                if dates:
-                    out[so] = dates[0]
-        except Exception:
-            out = {}
-        self._reg_dates = out
-        return out
+                row=dict(row);source_id=str(row['evidence_id'])
+                row.update(source_evidence_id=source_id,intent_id=iid,evidence_id='web-'+hashlib.sha256(f'{iid}:{source_id}'.encode()).hexdigest()[:24])
+                sources=r['web_sources']
+                if any(w['evidence_id']==row['evidence_id'] for w in sources):continue
+                same=next((w for w in sources if document_url_key(w['url'])==document_url_key(row['url'])),None)
+                if same is None:
+                    sources.append(row)
+                elif row.get('primary_eligible') and not same.get('primary_eligible'):
+                    sources[sources.index(same)]=row
+                elif row.get('primary_eligible') and same.get('primary_eligible') and row.get('source_text') and row['source_text'] not in str(same.get('source_text') or ''):
+                    # The same authenticated document may have a separate
+                    # status page and text page. Keep their distinct evidence,
+                    # but never count as two independent legal instruments.
+                    sources.append(row)
+        for iid in dict.fromkeys(i for i,_ in targets):
+            by_id[iid].update(web_queries=[],web_failures=[],web_available=False,web_sources=[])
+        for iid,q in targets:
+            accept(iid,q,fetched[q])
+        extras=[]
+        for iid in dict.fromkeys(i for i,_ in targets):
+            r=by_id[iid]
+            if r['web_available'] or (r['web_queries'] and not r['web_failures']):
+                extras.extend((iid,q) for q in followup_queries(r,r['web_queries']))
+        # Deduplicate across the entire request.
+        fetched.update(self._fetch_web_queries([q for _,q in extras if q not in fetched],official_only=True))
+        for iid,q in extras:
+            accept(iid,q,fetched[q])
+        for iid in dict.fromkeys(i for i,_ in targets):
+            state.note(f"web: intent={iid}; admissible={len(by_id[iid]['web_sources'])}")
+        return state
+
+    def _select_result(self, record: dict) -> dict:
+        """The only answer-evidence selection. No independent veto or LLM review."""
+        from .LegalIdentity import scope_key, scopes_overlap, legal_text, official_text, document_title_matches, is_number_only
+        from .LegalSourceExtractor import web_events, internal_events
+        from .TemporalResolution import compare_sources, provision_text, _current_observation
+        from .WebQueryBuilder import day_key
+        from graph.kg.loader import load_registry
+        primary = list(record.pop("qualified_primary_evidence")) if "qualified_primary_evidence" in record else self._primary(record)
+        anchors = record.get('anchor_candidates') or {}
+        docs = {str(d.get('number') or '').casefold() for d in anchors.get('documents') or [] if d.get('number')}
+        provisions = [p for p in anchors.get('provisions') or [] if p.get('article')]
+        identity_unverified = (record.get('anchor_verification') or {}).get('reason') in {'document_name_mismatch','document_name_unverified'}
+        if identity_unverified:
+            primary = []
+        gaps = self._relation_gaps(record)
+        raw_related = list(record.get('legal_context') or [])
+        related = [r for r in raw_related if r.get('evidence_id') and str(r.get('text') or '').strip()
+                   and (r.get('relation') or {}).get('canonical_status') != 'unverified'
+                   and (not r.get('primary_node_ids') or set(r['primary_node_ids']) & {e.get('node_id') for e in primary})]
+        web = []
+        for w in record.get('web_sources') or []:
+            if not w.get('evidence_id') or not legal_text(w) or w.get('relevance_status')!='RELEVANT' or w.get('support_status')!='supported':
+                continue
+            ext = w.get('legal_extraction') or {}
+            number = str(ext.get('source_document') or '').casefold()
+            events = web_events(w)
+            relates = any(e['target'][0] in docs and (not provisions or any(scopes_overlap(e['target'],(e['target'][0],str(p['article']).casefold(),str(p.get('clause') or '').casefold(),str(p.get('point') or '').casefold())) for p in provisions)) for e in events)
+            if identity_unverified:
+                explicit={str(n).casefold() for n in record.get('confirmed_document_numbers') or []}
+                if explicit and number not in explicit:
+                    continue
+                if not any(d.get('name') and not is_number_only(d['name'],d.get('number') or '') and document_title_matches(d['name'],w.get('title',''),number) for d in anchors.get('documents') or []):
+                    continue
+            elif docs and number not in docs and not relates:
+                continue
+            if provisions and not relates:
+                exact = [provision_text(str(w.get('source_text') or ''),(number,str(p['article']).casefold(),str(p.get('clause') or '').casefold(),str(p.get('point') or '').casefold())) for p in provisions if not p.get('document_number') or str(p['document_number']).casefold()==number]
+                if not any(exact):
+                    continue
+                w = {**w,'selected_text':'\n\n'.join(x for x in exact if x)}
+            web.append(w)
+        official = [w for w in web if official_text(w)]
+        copies = web if not official and not primary else []
+        web = official + copies
+        record['primary_evidence'],record['legal_context'],record['web_sources'] = primary,related,web
+        temporal = compare_sources(record,primary,related,web) if self._freshness_required(record) else None
+        ordinary_events = [] if temporal else internal_events(related) + [e for w in official for e in web_events(w)]
+        # Facts are rendered by the application. Synthesis receives only chosen
+        # source passages for exposition; it cannot choose a different status.
+        warnings = []
+        notices = []
+        if record.get('web_failures'):
+            warnings.append('web_verification_failed')
+            notices.append('Tra cứu Web gặp lỗi hoặc không hoàn tất; chưa thể xác minh đầy đủ thông tin bên ngoài.')
+        if record.get('web_decision') in {'WEB_REQUIRED','WEB_ELIGIBLE'} and not official:
+            warnings.append('web_verification_incomplete')
+            notices.append('Chưa tìm được căn cứ pháp lý chính thức từ Web đủ để đối chiếu.')
+        if not primary and record.get('web_decision') in {'WEB_REQUIRED','WEB_ELIGIBLE'}:
+            warnings.append('internal_evidence_missing_or_insufficient')
+            notices.append('Kho nội bộ chưa có hoặc chưa truy xuất được căn cứ phù hợp cho yêu cầu này.')
+        corpus = {str(n).casefold() for n in load_registry()}
+        outside = [w['evidence_id'] for w in official if str(w['legal_extraction'].get('source_document') or '').casefold() not in corpus]
+        if outside:
+            warnings.append('external_document_not_in_corpus')
+            notices.append('Có văn bản từ nguồn bên ngoài chưa được cập nhật vào kho LexAsk; vui lòng đối chiếu thêm với nguồn chính thức trước khi áp dụng.')
+        if gaps:
+            notices.append('Một số quan hệ sửa đổi hoặc bãi bỏ trong kho chưa có đủ căn cứ về nội dung/phạm vi; không khẳng định phần bị tác động đang áp dụng.')
+        if identity_unverified and not official:
+            notices.append('Chưa xác minh được tên và số hiệu văn bản yêu cầu.')
+        all_rows = primary + related + web
+        ids = {e['evidence_id'] for e in all_rows}
+        sections = []
+        fixed = []
+        iid = str(record['intent_id'])
+        from .GroundedSynthesis import excerpt_for
+        def add_section(label, rows, *, day='', reference=False):
+            row_ids = list(dict.fromkeys(e['evidence_id'] for e in rows if e['evidence_id'] in ids and excerpt_for(e)))
+            if row_ids:
+                sections.append({'section_id':f'{iid}:{len(sections)+1}', 'label':label,'date':day,'reference_only':reference,'evidence_ids':row_ids})
+        def add_fact(text, evidence_ids):
+            if text and evidence_ids and set(evidence_ids)<=ids:
+                block = {'text':text,'evidence_ids':list(dict.fromkeys(evidence_ids))}
+                if block not in fixed:
+                    fixed.append(block)
+        if temporal:
+            direct_doc = bool(docs and not provisions and record.get('anchor_scope')!='context' and record.get('temporal_mode') in {'current_status','effective_date','as_of_status'})
+            status_labels={'in_force':'còn hiệu lực','partially_in_force':'hết hiệu lực một phần','not_in_force':'hết hiệu lực toàn bộ','not_yet_in_force':'chưa có hiệu lực'}
+            for f in temporal['facts']:
+                if f['kind']=='entry_date' and (direct_doc or record.get('temporal_mode')=='effective_date'):
+                    add_fact(f"{f['document'].upper()}: ngày hiệu lực ghi trong {'kho nội bộ' if f['origin']=='internal' else 'nguồn chính thức'} là {f['date']}.",f['evidence_ids'])
+                elif f['kind']=='document_status' and direct_doc and f['document'] in docs:
+                    add_fact(f"Nguồn chính thức ghi nhận {f['document'].upper()} {status_labels.get(f['status'],f['status'])} tại ngày tra cứu {f['date']}.",f['evidence_ids'])
+                elif f['kind']=='publication' and record.get('temporal_mode')=='latest_publication':
+                    add_fact(f"Nguồn chính thức ghi ngày ban hành của {f['document'].upper()} là {f['date']}.",f['evidence_ids'])
+                elif f['kind']=='change' and (not docs or f['target'][0] in docs):
+                    if f.get('quote') and (not direct_doc or not f['target'][1]):
+                        add_fact(f"Sự kiện pháp lý ghi nhận ngày hiệu lực {f['date']} — {f['document']}: {f['quote']}",f['evidence_ids'])
+            if direct_doc and not fixed:
+                add_section('Thông tin văn bản từ kho nội bộ và nguồn tra cứu',primary+official,reference=True)
+            if not direct_doc:
+                for group in temporal['groups']:
+                    date = group['date']; affected=set(group['affected_internal_ids'])
+                    rows=[r for r in primary if r['evidence_id'] in group['internal_ids'] and r['evidence_id'] not in affected]
+                    rows += [w for w in official if w['evidence_id'] in group['web_ids']]
+                    add_section('Nội dung nguồn tại mốc '+date, rows, day=date,reference=not group['verified'])
+                    if group.get('corroborated_scopes'):
+                        notices.append(f'Đã đối chiếu trùng nội dung tại {len(group["corroborated_scopes"])} phạm vi điều khoản ở mốc {date}; không suy rộng thành xác nhận toàn bộ hiệu lực.')
+                    if not rows:
+                        notices.append(f'Chưa tìm được căn cứ nội dung phù hợp tại mốc {date}.')
+                if not temporal['groups']:
+                    add_section('Nội dung nguồn tham khảo; mốc cụ thể chưa xác định',primary+official,reference=True)
+                if record.get('temporal_mode')=='latest_publication':
+                    # Not-yet-effective acts may answer latest publication,
+                    # but must not be described as operative rules.
+                    add_section('Văn bản có ngày hiệu lực sau mốc truy vấn',[w for w in official if any(day_key(w['legal_extraction'].get('effective_date')) and day_key(w['legal_extraction']['effective_date'])>g['date'] for g in temporal['groups'])],reference=True)
+            if temporal['unresolved_difference']:
+                notices.append('Hai nguồn có khác biệt về cùng định danh/phạm vi hoặc ngày ghi nhận; chưa đủ căn cứ đồng nhất các thông tin đó.')
+            if not temporal['verified']:
+                notices.append('Nội dung đã dẫn là thông tin từ nguồn; chưa xác minh đầy đủ tình trạng hiệu lực hoặc quy định áp dụng tại mốc yêu cầu.')
+        else:
+            # Known canonical changes are relevant even for ordinary lookups.
+            # Keep the original text in the trace, not in operative answer material.
+            from .WebQueryBuilder import requested_days
+            day = (requested_days(record) or [''])[0]
+            events = ordinary_events
+            incoming = [e for e in events if e['day'] and e['day'] <= day and any(scopes_overlap(scope_key(r),e['target']) for r in primary)]
+            affected = {r['evidence_id'] for r in primary if any(scopes_overlap(scope_key(r),e['target']) for e in incoming)}
+            gap_rows=[r for r in raw_related if r.get('evidence_id') in gaps]
+            uncertain={r['evidence_id'] for r in primary if any(not g.get('primary_node_ids') or r.get('node_id') in g['primary_node_ids'] for g in gap_rows)}
+            # A word-level change must not erase the whole clause when the
+            # exact quoted phrase occurs once. Do not construct a version:
+            # present the original and operation as a single attributed block.
+            main = [r for r in primary if r['evidence_id'] not in affected|uncertain]
+            changed_documents = {e['target'][0] for e in events if e['day'] and e['day'] <= day}
+            eligible_web = []
+            observed_statuses = {}
+            for w in official:
+                ext = w['legal_extraction']
+                number = str(ext.get('source_document') or '').casefold()
+                if number in changed_documents:
+                    continue
+                eligible_web.append(w)
+                if ext.get('document_status_identity_verified') and _current_observation(w, day):
+                    observed_statuses.setdefault(number, set()).add(ext['document_effective_status'])
+
+            def current_document(w):
+                ext = w['legal_extraction']
+                number = str(ext.get('source_document') or '').casefold()
+                entry = ext.get('entry_date_evidence') or {}
+                start = day_key(ext.get('effective_date')) if ext.get('document_entry_date_verified') else ''
+                # A general status alone cannot resolve special start dates or transitional scope.
+                return bool(observed_statuses.get(number) == {'in_force'} and start and start <= day
+                            and not entry.get('exceptions') and not entry.get('has_transition'))
+
+            main += [w for w in eligible_web if current_document(w)]
+            add_section('',main)
+            unverified_web = [w for w in eligible_web if not current_document(w)]
+            if not primary:
+                add_section('Nội dung văn bản từ nguồn chính thức, chưa xác minh hiệu lực tại mốc áp dụng', unverified_web, reference=True)
+            if unverified_web or (official and not eligible_web):
+                warnings.append('web_verification_incomplete')
+                notices.append('Chưa xác minh được quy định từ Web còn áp dụng cho trường hợp được hỏi.')
+            add_section('Nội dung bản lưu chưa xác minh đầy đủ quan hệ tác động',[r for r in primary if r['evidence_id'] in uncertain and r['evidence_id'] not in affected],reference=True)
+            for row in primary:
+                changes=[e for e in incoming if scopes_overlap(scope_key(row),e['target'])]
+                if not changes:continue
+                add_section('Nội dung bản lưu có sửa đổi/bãi bỏ — đọc cùng căn cứ tác động bên dưới',[row],reference=True)
+                for e in changes:
+                    add_fact(f"Căn cứ tác động, ngày hiệu lực {e['day']}: {e['quote']}",[e['evidence_id']])
+            used={e['evidence_id'] for e in incoming}
+            # Other related provisions can support explanation, but cannot
+            # turn historical wording into an operative conclusion.
+            complementary=[r for r in related if r['evidence_id'] not in used and r.get('relation_type') not in {'AMENDS','REPEALS','REPLACES'}]
+            add_section('Căn cứ liên quan',complementary,reference=True)
+            if self._relationship_required(record):
+                for e in events:
+                    if e['day'] and e['quote']:
+                        add_fact(f"Sự kiện pháp lý ghi ngày hiệu lực {e['day']}: {e['quote']}",[e['evidence_id']])
+        if copies:
+            add_section('Nội dung văn bản từ Thư Viện Pháp Luật, chưa xác minh hiệu lực', copies, reference=True)
+        allowed = list(dict.fromkeys([e for section in sections for e in section['evidence_ids']]+[e for block in fixed for e in block['evidence_ids']]))
+        partial_temporal = bool(temporal and (not temporal['verified'] or not primary or not official or record.get('web_failures')))
+        relation_missing = bool(gaps or (self._relationship_required(record) and not (any(f['kind']=='change' for f in temporal['facts']) if temporal else ordinary_events)))
+        if relation_missing and not gaps:
+            notices.append('Chưa có đủ căn cứ xác minh quan hệ pháp lý được hỏi.')
+        return {'evidence_status':'candidate' if allowed else 'retrieval_error' if (record.get('internal_result') or {}).get('status')=='ERROR' and not web else 'insufficient',
+                'allowed_claim_evidence_ids':allowed,'excluded_claim_evidence_ids':sorted(ids-set(allowed)), 'sections':sections,'fixed_claims':fixed,'notices':list(dict.fromkeys(notices)),
+                'warnings':warnings,'temporal':temporal,'temporal_active':temporal is not None,'temporal_verified':bool(temporal and temporal['verified']),
+                'partial_temporal':partial_temporal,'partial_relation_gap':relation_missing,'partial_source_verification':bool(record.get('web_failures') or 'web_verification_incomplete' in warnings or outside),'outside_corpus_evidence_ids':outside}
+
+    def _resolve(self, state: OrchestratorState) -> OrchestratorState:
+        policy = {d['intent_id']:d for d in state.web_policy}
+        for record in state.intent_results:
+            decision = policy[str(record['intent_id'])]
+            record['web_decision'],record['web_decision_reason'] = decision['web_decision'],decision['reason']
+            if not record.get('execution_eligible'):
+                record['evidence_status'] = 'out_of_domain' if record.get('effective_scope')=='OUT_OF_DOMAIN' else 'scope_unresolved'
+                continue
+            if not self.use_web and decision['queries']:
+                record['web_failures']=[{'reason':'web_disabled'}]
+            result=self._select_result(record)
+            record['resolution']=result
+            record['evidence_status']=result['evidence_status']
+            selected=set(result['allowed_claim_evidence_ids'])
+            for field in ('primary_evidence','legal_context','web_sources'):
+                record[field]=[e for e in record.get(field) or [] if e['evidence_id'] in selected]
+        state.note('resolved: single intent-local evidence selection')
+        return state
+
+    def _synthesize(self, state: OrchestratorState) -> OrchestratorState:
+        from .GroundedSynthesis import generate, LIMITATIONS, excerpt_for
+        records=state.intent_results
+        primary=[e for r in records for e in r.get('primary_evidence') or []]
+        related=[e for r in records for e in r.get('legal_context') or []]
+        web=[e for r in records for e in r.get('web_sources') or []]
+        labels={e['evidence_id']:f'[{i}]' for i,e in enumerate(primary+related,1)}
+        labels.update({e['evidence_id']:f'[Web {i}]' for i,e in enumerate(web,1)})
+        generated,meta=generate(getattr(self.legal, "llm", None),state.question,records)
+        state.synthesis_metadata=meta
+        answers=[]
+        for index,record in enumerate(records,1):
+            resolution=record.get('resolution') or {}
+            status=record.get('evidence_status','insufficient')
+            claims=[];parts=[]
+            def render(block):
+                claims.append(block)
+                return block['text'].strip()+' '+' '.join(labels[e] for e in block['evidence_ids'])
+            if status=='candidate':
+                rows={e['evidence_id']:e for field in ('primary_evidence','legal_context','web_sources') for e in record.get(field) or []}
+                for section in resolution['sections']:
+                    blocks=generated.get(section['section_id'])
+                    if not blocks:
+                        # Expose failure explicitly; do not lose retrieved material.
+                        blocks=[{'text':excerpt_for(rows[eid]),'evidence_ids':[eid]} for eid in section['evidence_ids'] if excerpt_for(rows[eid])]
+                        record['presentation_fallback']=True
+                    if blocks:
+                        title=section['label']
+                        if section['reference_only'] and section.get('date'):
+                            title += ' (tham khảo, chưa xác nhận áp dụng)'
+                        elif section['reference_only'] and not title:
+                            title='Nội dung tham khảo'
+                        parts.append(('**'+title+'**\n\n' if title else '')+'\n\n'.join(render(b) for b in blocks))
+                if resolution['fixed_claims']:
+                    parts.append('\n\n'.join(render(b) for b in resolution['fixed_claims']))
+                status='answered' if claims else 'insufficient'
+            if status=='out_of_domain':
+                topic=' '.join(str(record.get('original_query') or record.get('resolved_query') or '').split())[:240]
+                parts=[f'Yêu cầu “{topic}” nằm ngoài phạm vi hỗ trợ của LexAsk. Hệ thống chỉ tra cứu pháp luật doanh nghiệp, thuế GTGT, thuế TNDN và quản lý thuế Việt Nam.']
+            elif not parts:
+                parts=[LIMITATIONS.get(status,LIMITATIONS['insufficient'])]
+            if record.get('presentation_fallback'):
+                parts.append('Không hoàn tất phần diễn đạt tự động; nội dung trên là trích đoạn trực tiếp từ nguồn đã chọn.')
+            parts.extend(resolution.get('notices') or [])
+            record['answer']='\n\n'.join(parts)
+            record['claims']=claims;record['evidence_status']=status
+            record['execution_status']='COMPLETED' if status=='answered' else 'SKIPPED' if status in {'out_of_domain','scope_unresolved'} else 'ERROR' if status=='retrieval_error' else 'INSUFFICIENT'
+            heading=f"### {index}. {record.get('original_query') or record.get('resolved_query') or ''}\n\n" if len(records)>1 else ''
+            answers.append(heading+record['answer'])
+        state.final_answer='\n\n'.join(answers)
+        state.web_sources=web
+        state.claim_evidence_review={'status':'structural_validation_only','claims':[{'intent_id':r['intent_id'],**c} for r in records for c in r.get('claims') or []]}
+        state.note(f"synthesis: {meta['status']}; calls={meta['calls']}")
+        return state
 
     def run(
         self,
@@ -965,77 +889,141 @@ class Orchestrator:
         conversation_state: dict[str, Any] | None = None,
         query_time: str = "",
     ) -> dict[str, Any]:
-        """Trả lời 1 câu hỏi (đi qua đồ thị LangGraph nếu có)."""
-        runtime = None
-        started = time.perf_counter()
-        try:
-            from .tracing import current_runtime_trace
-            runtime = current_runtime_trace()
-        except Exception:
-            pass
+        """Execute the validated plan and synthesize one response."""
         planner_plan = planner_output if isinstance(planner_output, dict) else {}
-        if planner_plan.get("planner_contract") != "unified_v1":
-            return {"answer": "", "route": "error", "trace": ["planner: invalid contract"]}
-        safety = safety_result if isinstance(safety_result, dict) else {"intents": []}
-        execution = self.execute_plan(planner_plan, safety, query_time=query_time)
-        state = OrchestratorState(
-            question=str(planner_plan.get("original_query") or ""),
-            planner_plan=planner_plan,
-            query_time=query_time,
-        )
-        state.intent_results = execution
-        state.note("planner output accepted")
-        state.note("scope safety result accepted")
-        state.note("execution eligibility merged")
-        state.note("anchor verification and lane selection completed")
-        return {
-            "answer": "",
-            "route": "planned",
-            "planner_plan": planner_plan,
-            "safety_gate": safety,
-            "per_intent": execution,
-            "execution_status": "PLANNED",
-            "trace": state.trace,
-        }
+        base = {"planner_plan": planner_plan, "safety_gate": safety_result if isinstance(safety_result, dict) else {"intents": []}}
+        if planner_plan.get("planner_contract") != "unified_v1" or planner_plan.get("planner_error"):
+            return {**base, "answer": "", "route": "error", "execution_status": "FAILED", "failure_stage": "planner", "failure_reason": "invalid_contract", "trace": ["planner: invalid contract"]}
+        safety = base["safety_gate"]
+        interaction = planner_plan.get("interaction_type")
+        if planner_plan.get("pending_action") == "CANCEL_PENDING":
+            return {**base, "answer": "Đã hủy yêu cầu đang chờ làm rõ. Bạn có thể đặt câu hỏi mới.",
+                    "route": "interaction", "execution_status": "COMPLETED", "intent_results": [], "trace": ["pending request cancelled"]}
+        if interaction in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"}:
+            messages = {
+                "GREETING": "Xin chào! Tôi có thể hỗ trợ bạn tra cứu pháp luật doanh nghiệp và thuế Việt Nam.",
+                "THANKS": "Rất vui được hỗ trợ bạn. Bạn có thể tiếp tục đặt câu hỏi pháp luật.",
+                "GOODBYE": "Cảm ơn bạn đã sử dụng LexAsk. Hẹn gặp lại!",
+                "CAPABILITY_QUERY": "Tôi hỗ trợ tra cứu pháp luật doanh nghiệp và thuế Việt Nam, gồm thủ tục đăng ký kinh doanh, quy định thuế, điều khoản pháp luật và thông tin hiệu lực khi có đủ căn cứ. Bạn có thể đặt câu hỏi bằng ngôn ngữ tự nhiên.",
+            }
+            return {**base, "answer": messages[interaction], "route": "interaction",
+                    "execution_status": "COMPLETED", "intent_results": [], "trace": ["non-legal interaction"]}
+        stage = "execution"
+        try:
+            merged = self.merge_execution_eligibility(planner_plan, safety)
+            needs_clarification = bool(planner_plan.get("needs_clarification")) or any(
+                i.get("needs_clarification") or i.get("query_status") == "NEEDS_CLARIFICATION"
+                for i in merged if i.get("effective_scope") != "OUT_OF_DOMAIN")
+            with RuntimeStage("anchor_routing"):
+                execution = merged if needs_clarification else self._route_intents(merged, query_time=query_time)
+            state = OrchestratorState(
+                question=str(planner_plan.get("original_query") or ""),
+                planner_plan=planner_plan,
+                planner_state=conversation_state if isinstance(conversation_state, dict) else None,
+                query_time=query_time,
+            )
+            state.intent_results = execution
+            state.note("planner output accepted")
+            state.note("scope safety result accepted")
+            state.note("execution eligibility merged")
+            if not needs_clarification:
+                state.note("anchor verification and lane selection completed")
+            clarification_items = [
+                item for item in execution
+                if isinstance(item, dict) and item.get("effective_scope") != "OUT_OF_DOMAIN" and (
+                    item.get("needs_clarification") is True
+                    or item.get("clarification_required") is True
+                    or str(item.get("query_status") or "").upper() == "NEEDS_CLARIFICATION"
+                )
+            ]
+            root_needs_clarification = (
+                planner_plan.get("needs_clarification") is True
+                or str(planner_plan.get("query_status") or "").upper() == "NEEDS_CLARIFICATION"
+            )
+            if root_needs_clarification or clarification_items:
+                question = str(
+                    planner_plan.get("clarification_question")
+                    or next((item.get("clarification_question") for item in clarification_items
+                             if item.get("clarification_question")), "")
+                ).strip()
+                state.final_answer = question or "Vui lòng làm rõ yêu cầu pháp lý trước khi tra cứu."
+                state.route = "clarification"
+                state.note("clarification: early return")
+                return {
+                    **base, "answer": state.final_answer, "route": "clarification",
+                    "execution_status": "CLARIFICATION_REQUIRED", "per_intent": execution,
+                    "intent_results": execution, "trace": state.trace,
+                    "clarification_question": state.final_answer,
+                }
+            stage = "internal"
+            # Required Web queries are known after Planner/safety/anchor routing.
+            # Workers only fetch; the orchestrator alone mutates intent state.
+            from .WebQueryBuilder import build_web_queries
+            required_queries = [q
+                                for r in state.intent_results if r.get("execution_eligible")
+                                and not r.get("needs_clarification") and r.get("query_status") == "READY"
+                                and (self._freshness_required(r) or r.get('requires_freshness') is True or self._relationship_required(r))
+                                for q in build_web_queries(r)] if self.use_web else []
+            required_queries = [q for q in required_queries if q]
+            prefetched = {}
+            if required_queries:
+                from concurrent.futures import ThreadPoolExecutor
+                def required_web():
+                    with RuntimeStage("required_web_prefetch"):
+                        return self._fetch_web_queries(required_queries)
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    future = pool.submit(contextvars.copy_context().run, required_web)
+                    with RuntimeStage("internal_retrieval"):
+                        self._run_internal(state)
+                    prefetched = future.result()
+            else:
+                with RuntimeStage("internal_retrieval"):
+                    self._run_internal(state)
+            stage = "web_decision"
+            with RuntimeStage("web_decision"):
+                state.web_policy = self._web_decisions(state)
+                self._emit_web_decision(state)
+            next_stage = "web" if self.use_web and self._web_targets(state) else "synthesize"
+            if next_stage == "web":
+                stage = "web"
+                with RuntimeStage("web_stage"):
+                    self._run_web(state, prefetched=prefetched)
+            stage = "resolution"
+            with RuntimeStage("resolution"):
+                self._resolve(state)
+            stage = "synthesis"
+            with RuntimeStage("synthesis"):
+                self._synthesize(state)
+            statuses = [r.get("evidence_status") for r in state.intent_results]
+            errors = {"retrieval_error", "synthesis_failed"}
+            all_failed = bool(statuses) and all(x in errors for x in statuses)
+            primary = [e for r in state.intent_results for e in (r.get("primary_evidence") or [])]
+            related = [e for r in state.intent_results for e in (r.get("legal_context") or [])]
+            result = {
+                **base, "answer": state.final_answer, "route": "error" if all_failed else (state.route or next_stage),
+                "execution_status": "FAILED" if all_failed else ("PARTIAL" if any(x in errors for x in statuses) else "COMPLETED"),
+                "per_intent": state.intent_results, "intent_results": state.intent_results,
+                "trace": state.trace, "evidence": primary + related, "primary_evidence": primary, "legal_context": related,
+                "web_sources": state.web_sources, "claim_evidence_review": state.claim_evidence_review,
+                "synthesis_metadata": state.synthesis_metadata, "planner_state": conversation_state or {},
+                "metadata": _field(state.internal_answer, "metadata", {}) or {},
+            }
+            if all_failed:
+                result["failure_stage"] = "synthesis" if "synthesis_failed" in statuses else "retrieval"
+            return result
+        except Exception as exc:
+            return {**base, "answer": "Không thể hoàn tất xử lý do lỗi kỹ thuật.",
+                    "route": "error", "execution_status": "FAILED", "failure_stage": stage,
+                    "failure_reason": type(exc).__name__, "upstream_status": getattr(exc, "status_code", None), "per_intent": locals().get("execution", []),
+                    "intent_results": locals().get("state", OrchestratorState()).intent_results,
+                    "trace": locals().get("state", OrchestratorState()).trace + [f"{stage}: failed"]}
 
-    def _route_after_internal(
-        self, state: OrchestratorState
-    ) -> str:
-        self._emit_web_decision(state)
-        if self.use_web and self._needs_web(state):
-            return "web"
-        return "synthesize"
 
     def _emit_web_decision(self, state: OrchestratorState) -> None:
-        """Trace: web được gọi hay skip + LÍ DO."""
-        tracer = self.tracer
-        if tracer is None:
-            return
-        from .tracing import OK, SKIPPED
-
-        go_web = self.use_web and self._needs_web(state)
-        intent = _field(getattr(state, "understanding", None), "intent", "")
-        route = _field(state, "route", "")
-        internal = _field(state, "internal_answer", None)
-        has_ev = bool(_field(internal, "evidence", []))
-        if go_web:
-            reason = (
-                f"intent {intent} (đồ thị/thời gian, vector không biết)"
-                if intent in (INTENT_HIEU_LUC, INTENT_TIME_TRAVEL)
-                else "internal answer None / evidence rỗng"
-            )
-        elif not self.use_web:
-            reason = "web tắt (use_web=False)"
-        elif _field(_field(internal, "metadata", {}) or {}, "execution") == "ERROR":
-            reason = "execution error: stop downstream Web call"
-        elif route == "fast_track":
-            reason = "fast-track: KG tất định, không cần web"
-        else:
-            reason = "nội bộ đủ evidence + intent không thời gian -> web skip"
-        tracer.emit(
-            "web_decision", OK if go_web else SKIPPED, reason=reason,
-            data={"intent": intent, "route": route, "has_evidence": has_ev},
-        )
+        if self.tracer is not None:
+            from .tracing import OK, SKIPPED
+            self.tracer.emit("web_decision", OK if self.use_web and self._web_targets(state) else SKIPPED,
+                             reason="per_intent_web_policy", data={"enabled": self.use_web, "decisions": state.web_policy})
 
 
 def _field(obj: Any, name: str, default: Any = None) -> Any:
@@ -1046,27 +1034,6 @@ def _field(obj: Any, name: str, default: Any = None) -> Any:
         return obj.get(name, default)
     return getattr(obj, name, default)
 
-
-def _as_dict(value: Any) -> dict[str, Any] | None:
-    """Chuẩn hoá object/dict về dict (LangGraph serialize state -> dict)."""
-    if value is None:
-        return None
-    if isinstance(value, dict):
-        return value
-    to_dict = getattr(value, "to_dict", None)
-    if callable(to_dict):
-        return to_dict()
-    return None
-
-
-class _EvidenceShim:
-    """Bọc dict evidence thành object có `.text` cho format_evidence_block."""
-
-    __slots__ = ("text", "citation")
-
-    def __init__(self, data: dict[str, Any]) -> None:
-        self.text = str(data.get("text") or "")
-        self.citation = str(data.get("citation") or "")
 
 
 __all__ = ["Orchestrator", "OrchestratorState"]

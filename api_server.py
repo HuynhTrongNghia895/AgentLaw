@@ -5,14 +5,19 @@ Provides /api/metadata and /api/chat bridging the frontend with Orchestrator.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone, timedelta
 import asyncio
+import hashlib
+import json
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from functools import lru_cache
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -39,9 +44,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from agents.QueryDecomposer import QueryDecomposer, SWITCH_CONFIRM_LABEL, SWITCH_KEEP_LABEL
+from agents.Orchestrator import Orchestrator, scope_safety_gate
+
 # Orchestrator singleton holder
 _orchestrator = None
 _init_error = None
+_init_lock = threading.Lock()
+_warmup_state = {"embedding": "not_requested", "reranker": "not_requested"}
 
 
 def get_orchestrator():
@@ -49,22 +59,56 @@ def get_orchestrator():
     global _orchestrator, _init_error
     if _orchestrator is not None:
         return _orchestrator
-    try:
-        from agents.Orchestrator import Orchestrator
+    with _init_lock:
+        if _orchestrator is not None:
+            return _orchestrator
+        try:
+            from agents.LegalRetrieval import LegalRetrievalAgent
+            from agents.WebSearchAgent import WebSearchAgent
+            from agents.llm import get_llm
+            from retrieval.vector_store import VectorStore
 
-        _orchestrator = Orchestrator()
-        return _orchestrator
-    except Exception as exc:
-        _init_error = str(exc)
-        print(f"[api_server] Error initializing Orchestrator: {exc}", file=sys.stderr)
-        raise exc
+            shared_llm = get_llm()
+            store = VectorStore(
+                processed_root=ROOT_DIR / "data" / "processed",
+                index_root=ROOT_DIR / "data" / "vector_db",
+            )
+            legal = LegalRetrievalAgent(store=store, llm=shared_llm)
+            web = WebSearchAgent()
+            _orchestrator = Orchestrator(legal=legal, web=web)
+            _init_error = None
+            return _orchestrator
+        except Exception as exc:
+            _init_error = str(exc)
+            print(f"[api_server] Error initializing Orchestrator: {exc}", file=sys.stderr)
+            raise
+
+
+def warmup_models():
+    """Optional startup warm-up. No provider calls, no data or DB writes."""
+    from retrieval.embedder import embed_query
+    from retrieval.Reranker import rerank
+    operations = {"embedding": lambda: embed_query("quy định pháp luật"),
+                  "reranker": lambda: rerank("quy định pháp luật", [{"text": "Nội dung văn bản pháp luật"}], top_n=1)}
+    for key, fn in operations.items():
+        if os.getenv(f"LEXASK_WARMUP_{key.upper()}", "0").strip() != "1":
+            _warmup_state[key] = "not_requested"
+            continue
+        _warmup_state[key] = "warming"
+        try:
+            fn()
+            _warmup_state[key] = "ready"
+        except Exception as exc:
+            _warmup_state[key] = "failed"
+            print(f"[api_server] {key} warmup failed: {type(exc).__name__}", file=sys.stderr)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
-        get_orchestrator()
+        await asyncio.to_thread(get_orchestrator)
         print("[api_server] Orchestrator initialized successfully.")
+        await asyncio.to_thread(warmup_models)
     except Exception as e:
         print(f"[api_server] Orchestrator pre-warm warning (will retry on request): {e}", file=sys.stderr)
     yield
@@ -76,6 +120,17 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+
+class TracedHTTPException(HTTPException):
+    def __init__(self, status_code, detail, diagnostics):
+        super().__init__(status_code=status_code, detail=detail)
+        self.diagnostics = diagnostics
+
+
+@app.exception_handler(TracedHTTPException)
+async def traced_http_error(request, exc):
+    return JSONResponse(status_code=exc.status_code, content=jsonable_encoder({"detail": exc.detail, **exc.diagnostics}))
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -89,10 +144,69 @@ app.add_middleware(
 )
 
 
+PLANNER_STATE_SCHEMA_VERSION = 1
+
+
+def validate_planner_state(value: Any) -> dict[str, Any] | None:
+    """Accept only versioned opaque planner state; malformed state degrades safely."""
+    if not isinstance(value, dict):
+        return None
+    if value.get("schema_version") != PLANNER_STATE_SCHEMA_VERSION:
+        return None
+    if any(key in value and not isinstance(value[key], dict) for key in ("pending", "legal_context")):
+        return None
+    if "intents" in value and not isinstance(value["intents"], list):
+        return None
+    return value
+
+
+def build_conversation_context(value: Any, state: dict[str, Any] | None) -> dict[str, Any]:
+    """Adapt the two transport fields to the existing Planner context contract."""
+    context = dict(value) if isinstance(value, dict) else {}
+    if isinstance(value, str) and value.strip():
+        context["legacy_context"] = value.strip()
+    if not isinstance(context.get("turns"), list):
+        context["turns"] = []
+    context["turns"] = [turn for turn in context["turns"] if isinstance(turn, dict)][-20:]
+    if state is not None:
+        context["planner_state"] = state
+        for key in ("pending", "legal_context", "last_interaction", "intents", "original_query", "resolved_query"):
+            if key in state:
+                context[key] = state[key]
+    for key in ("pending", "legal_context"):
+        if not isinstance(context.get(key), dict):
+            context.pop(key, None)
+    return context
+
+
+def build_next_planner_state(previous: dict[str, Any], plan: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """Persist Planner decisions rather than the stale Orchestrator input state."""
+    state = Orchestrator.update_state(previous, plan, result)
+    state["schema_version"] = PLANNER_STATE_SCHEMA_VERSION
+    preserve_task = (plan.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE", "CAPABILITY_QUERY"}
+                     and not (previous.get("pending") or {}).get("active"))
+    task = previous if preserve_task else plan
+    state["intents"] = task.get("intents") or []
+    state["original_query"] = task.get("original_query") or ""
+    state["resolved_query"] = task.get("resolved_query") or ""
+    if result.get("execution_status") == "CLARIFICATION_REQUIRED" or result.get("route") == "clarification":
+        state["pending"]["active"] = True
+        state["pending"]["clarification_question"] = (
+            result.get("clarification_question") or state["pending"].get("clarification_question") or ""
+        )
+        # Keep the initial question during explicit clarification replies.
+        if previous.get("pending", {}).get("active") and plan.get("interaction_type") == "CLARIFICATION_RESPONSE" and plan.get("pending_action") != "CONFIRMED_SWITCH":
+            state["pending"]["original_question"] = previous["pending"].get("original_question") or state["pending"]["original_question"]
+    if plan.get("pending_action") == "REQUEST_SWITCH_CONFIRMATION":
+        state["pending"]["switch_query"] = plan.get("pending_switch_query") or ""
+        state["pending"]["previous_clarification_question"] = plan.get("previous_clarification_question") or ""
+    return state
+
+
 class ChatRequest(BaseModel):
     message: str = Field(..., description="User query text")
     userAnswer: Optional[str] = Field(default="", description="User response for clarification wizard")
-    conversationContext: Optional[str] = Field(default="", description="Multi-turn conversation history text")
+    conversationContext: Optional[Any] = Field(default=None, description="Versioned structured conversation state")
     plannerState: Optional[dict[str, Any]] = Field(default=None, description="Planner state for resuming clarification")
     queryTime: Optional[str] = Field(default="", description="Optional temporal anchor")
 
@@ -104,7 +218,6 @@ def clean_technical_artifacts(text: str) -> str:
     cleaned = re.sub(r">>+", "", text)
     cleaned = re.sub(r"<<+", "", cleaned)
     cleaned = re.sub(r"\[\[INTENT:\d+\]\]", "", cleaned)
-    cleaned = re.sub(r"(?m)^\s*$\n+", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
 
@@ -142,82 +255,58 @@ def get_system_internal_documents() -> list[str]:
     return []
 
 
+@lru_cache(maxsize=1)
+def runtime_fingerprint() -> str:
+    """Hash the loaded project source and non-secret runtime config for resume.
+
+    Does not hash secrets or claim to fingerprint a mutable external database.
+    """
+    digest = hashlib.sha256()
+    files = [ROOT_DIR / "api_server.py", *sorted(p for p in (ROOT_DIR / "src").rglob("*") if p.is_file() and p.suffix in {".py", ".md"} and "__pycache__" not in p.parts)]
+    for path in files:
+        digest.update(str(path.relative_to(ROOT_DIR)).replace("\\", "/").encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    keys = ("LLM_PROVIDER", "OPENAI_MODEL", "OLLAMA_MODEL", "OPENAI_TIMEOUT", "OPENAI_MAX_RETRIES", "OPENAI_SEND_REASONING", "LUNA_PLANNER_EFFORT", "LUNA_TOOL_EFFORT", "LUNA_SYNTHESIS_EFFORT", "LEXASK_RERANK_DEVICE", "LEXASK_RERANK_FP16", "LEXASK_RERANK_BATCH_SIZE", "LEXASK_INTENT_WORKERS", "LEXASK_WARMUP_EMBEDDING", "LEXASK_WARMUP_RERANKER", "AGENTLAW_RUNTIME_TRACE", "GRAPHITI_GROUP_ID")
+    digest.update(json.dumps({key: os.getenv(key, "") for key in keys}, sort_keys=True).encode())
+    registry = ROOT_DIR / "data" / "metadata" / "DocumentRegistry.csv"
+    if registry.is_file():
+        digest.update(hashlib.sha256(registry.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 @app.get("/api/metadata")
 async def get_metadata():
     """Return backend readiness status, internal database date, and indexed document list."""
-    is_ready = True
-    if _init_error and _orchestrator is None:
-        is_ready = False
+    is_ready = _orchestrator is not None
 
     return JSONResponse(
         content=jsonable_encoder({
             "internalDataLabel": "Dữ liệu nội bộ",
             "internalDataDate": get_system_internal_date(),
             "internalDocuments": get_system_internal_documents(),
-            "readiness": "ready" if is_ready else "offline",
+            "readiness": "degraded" if is_ready and "failed" in _warmup_state.values() else "ready" if is_ready else "offline",
+            "modelWarmup": dict(_warmup_state),
+            "runtimeFingerprint": runtime_fingerprint(),
             "isMock": False,
         })
     )
 
 
-def _extract_web_points(source: dict[str, Any]) -> list[str]:
-    """Build clean bullet points from legal_extraction or snippet content."""
-    points: list[str] = []
-    extraction = source.get("legal_extraction") or {}
-    if isinstance(extraction, dict):
-        doc_num = str(extraction.get("document_number") or "").strip()
-        pub_date = str(extraction.get("publication_date") or "").strip()
-        eff_date = str(extraction.get("effective_date") or "").strip()
-        if doc_num:
-            meta_bits = [f"Số hiệu văn bản ghi nhận: {doc_num}"]
-            if pub_date:
-                meta_bits.append(f"ban hành {pub_date}")
-            if eff_date:
-                meta_bits.append(f"hiệu lực {eff_date}")
-            points.append(" — ".join(meta_bits))
-
-        for rel in (extraction.get("relations") or [])[:3]:
-            if isinstance(rel, dict):
-                desc = str(
-                    rel.get("statement")
-                    or rel.get("summary")
-                    or rel.get("relation_type")
-                    or ""
-                ).strip()
-                if desc:
-                    points.append(clean_technical_artifacts(desc)[:240])
-
-        for item in (extraction.get("provisions") or extraction.get("clauses") or extraction.get("excerpts") or [])[:3]:
-            text_val = item.get("text") if isinstance(item, dict) else str(item)
-            clean_val = clean_technical_artifacts(re.sub(r"<[^>]+>", " ", str(text_val or "")))
-            if clean_val and clean_val.upper() not in {"AMENDS", "GUIDES", "MIXED"} and clean_val not in points:
-                points.append(clean_val[:260] + ("…" if len(clean_val) > 260 else ""))
-
-    if not points:
-        raw_content = clean_technical_artifacts(re.sub(r"<[^>]+>", " ", str(source.get("content") or "")))
-        sentences = [
-            s.strip()
-            for s in re.split(r"(?<=[.!?])\s+|\n+", raw_content)
-            if len(s.strip()) >= 25 and s.strip().upper() not in {"AMENDS", "GUIDES", "MIXED"}
-        ]
-        for sent in sentences[:3]:
-            points.append(sent[:260] + ("…" if len(sent) > 260 else ""))
-
-    return points
-
-
 def _build_web_context(raw_web_sources: list[Any]) -> list[dict[str, Any]]:
-    """Map raw web search sources to structured WebExtractedItem cards."""
+    """Map qualified legal sources to structured WebExtractedItem cards."""
+    from agents.LegalIdentity import legal_text
+
     items: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
+    seen_sources: set[str] = set()
     for idx, src in enumerate(raw_web_sources):
-        if not isinstance(src, dict):
+        if not isinstance(src, dict) or not legal_text(src):
             continue
         url = str(src.get("url") or "").strip()
-        if url and url in seen_urls:
+        identity = str(src.get("evidence_id") or src.get("source_id") or url)
+        if identity and identity in seen_sources:
             continue
-        if url:
-            seen_urls.add(url)
+        if identity:
+            seen_sources.add(identity)
 
         host = ""
         if url:
@@ -231,20 +320,28 @@ def _build_web_context(raw_web_sources: list[Any]) -> list[dict[str, Any]]:
         if authority_tier not in ("official", "secondary", "unknown"):
             authority_tier = "unknown"
 
+        # Presentation id is intentionally separate from stable legal identity.
+        stable_id = str(src.get("evidence_id") or src.get("source_id") or "")
         items.append({
-            "id": f"web-{idx}-{uuid.uuid4().hex[:6]}",
+            "id": f"web-{idx}",
+            "evidenceId": stable_id or None,
+            "citationNumber": len(items) + 1,
+            "intentId": src.get("intent_id"),
+            "sourceId": str(src.get("source_id") or "") or None,
+            "resultId": str(src.get("result_id") or "") or None,
             "title": title,
             "sourceDomain": source_domain,
             "url": url,
             "date": str(src.get("date") or "").strip() or None,
             "authorityTier": authority_tier,
-            "extractedPoints": _extract_web_points(src),
+            "sourceRole": "legal_text" if authority_tier == "official" else "reference",
+            "extractedPoints": [str(e.get("text") or "") for e in src.get("source_excerpts", []) if isinstance(e, dict) and e.get("text")],
             "warning": f"Cần tìm hiểu thêm và đối chiếu văn bản gốc tại {source_domain}",
         })
     return items
 
 
-def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation_ctx: str) -> dict[str, Any]:
+def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation_ctx: Any) -> dict[str, Any]:
     """Map Orchestrator.run output dictionary to frontend ChatMessage schema."""
     answer_text = clean_technical_artifacts(
         raw_out.get("answer") or raw_out.get("follow_up") or ""
@@ -313,6 +410,9 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
     ):
         abstained = True
 
+    if raw_out.get("synthesis_metadata") is not None:
+        # Structured synthesis already controls per-intent coverage and evidence identity.
+        abstained = False
     if abstained:
         raw_primary = []
         raw_context = []
@@ -329,6 +429,8 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
     citations = []
 
     def _dedupe_key(item: dict[str, Any], ev_type: str) -> tuple:
+        if item.get("evidence_id"):
+            return (ev_type, str(item["evidence_id"]))
         meta = item.get("metadata") or {}
         return (
             ev_type,
@@ -340,6 +442,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
 
     def process_evidence_item(item: dict[str, Any], ev_type: str, index: int):
         node_id = str(item.get("node_id") or f"{ev_type}-{index}")
+        evidence_id = str(item.get("evidence_id") or node_id)
         citation_raw = item.get("citation") or item.get("so_hieu") or "Văn bản nội bộ"
         citation_clean = clean_technical_artifacts(str(citation_raw))
 
@@ -375,9 +478,8 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
             source_kind = "web"
             source_label = "Web chính thức"
 
-        effective_status = "confirmed"
-        if raw_out.get("route") == "time_travel" or "tạm thời" in excerpt.lower():
-            effective_status = "provisional"
+        # A stored date or related KG edge does not prove current validity.
+        effective_status = "provisional" if item.get("effective_date") or meta.get("effective_date") else "unknown"
 
         raw_relations = meta.get("relations") or item.get("relations") or []
         if isinstance(raw_relations, (str, dict)):
@@ -397,7 +499,8 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                     "title": title_value,
                     "citation": title_value if relation_type else "",
                     "excerpt": None,
-                    "relationType": "Sửa đổi, bổ sung" if relation_type.upper() == "AMENDS" else relation_type,
+                    "relationType": relation_type.upper(),
+                    "relationLabel": {"AMENDS": "Sửa đổi, bổ sung", "REPEALS": "Bãi bỏ", "REPLACES": "Thay thế", "GUIDES": "Hướng dẫn thi hành"}.get(relation_type.upper(), relation_type),
                     "effectiveDate": None,
                 }
             elif isinstance(rel, dict):
@@ -420,8 +523,9 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                     "title": clean_technical_artifacts(str(title_value).strip()),
                     "citation": clean_technical_artifacts(str(citation_value).strip()),
                     "excerpt": clean_technical_artifacts(str(excerpt_value).strip()) or None,
-                    "relationType": "Sửa đổi, bổ sung" if relation_type.upper() == "AMENDS" else relation_type,
-                    "effectiveDate": rel.get("effectiveDate") or rel.get("effective_date") or rel.get("valid_at"),
+                    "relationType": relation_type.upper(),
+                    "relationLabel": {"AMENDS": "Sửa đổi, bổ sung", "REPEALS": "Bãi bỏ", "REPLACES": "Thay thế", "GUIDES": "Hướng dẫn thi hành"}.get(relation_type.upper(), relation_type),
+                    "effectiveDate": rel.get("effectiveDate") or rel.get("effective_date"),
                 }
             else:
                 continue
@@ -433,7 +537,11 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                 relations.append(relation)
 
         evidence_obj = {
-            "id": node_id,
+            "id": evidence_id,
+            "evidenceId": evidence_id,
+            "intentId": item.get("intent_id"),
+            "citationNumber": len(evidences) + 1,
+            "nodeId": node_id,
             "type": ev_type,
             "title": title,
             "citation": so_hieu,
@@ -449,7 +557,11 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         evidences.append(evidence_obj)
 
         citation_obj = {
-            "id": node_id,
+            "id": evidence_id,
+            "evidence_id": evidence_id,
+            "citationNumber": len(citations) + 1,
+            "intent_id": item.get("intent_id"),
+            "node_id": node_id,
             "title": title,
             "documentName": so_hieu,
             "sourceLabel": source_label,
@@ -479,43 +591,16 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
     # 3. Verification Banner
     verification_banner = None
     route = str(raw_out.get("route") or "")
-    conflict_report = raw_out.get("conflict_report") or {}
-    web_avail = raw_out.get("web_available")
-    temporal_verification = raw_out.get("temporal_verification") or {}
-    temporal_status = str(temporal_verification.get("status") or "")
-
-    if route == "time_travel":
-        if temporal_status == "confirmed":
-            verification_banner = {
-                "status": "confirmed",
-                "title": "Đã xác minh mốc thời gian",
-                "message": "Nguồn web đã trả kết quả hợp lệ cho mốc thời gian hỏi; đối chiếu thêm văn bản chính thức khi cần.",
-            }
-        elif temporal_status == "unverified":
-            verification_banner = {
-                "status": "unverified",
-                "title": "Chưa xác minh được nguồn web",
-                "message": "Web không khả dụng; kết quả thời điểm hỏi mang tính tham khảo, chưa xác minh bằng nguồn chính thức.",
-            }
-        else:
-            verification_banner = {
-                "status": "provisional",
-                "title": "Xác minh thời gian (tạm thời)",
-                "message": "Kết quả thời điểm hỏi dựa trên nội bộ/cơ sở dữ liệu; web chưa trả nguồn hợp lệ để xác minh."
-                           + (" Đối chiếu ngày hiệu lực văn bản gốc khi cần." if temporal_verification.get("web_status") in ("no_result", "called") else ""),
-            }
-    elif conflict_report and (conflict_report.get("has_conflict") or conflict_report.get("status") == "CONFLICT"):
-        verification_banner = {
-            "status": "provisional",
-            "title": "Cảnh báo xung đột văn bản",
-            "message": conflict_report.get("summary") or "Phát hiện sự khác biệt giữa các văn bản pháp luật liên quan.",
-        }
-    elif web_avail is False:
-        verification_banner = {
-            "status": "provisional",
-            "title": "Cảnh báo nguồn ngoài",
-            "message": "Không thể kết nối CSDL Web mở rộng; kết quả được tổng hợp hoàn toàn từ cơ sở dữ liệu nội bộ.",
-        }
+    resolved = [r for r in raw_out.get('intent_results',[]) if isinstance(r,dict) and r.get('execution_eligible')]
+    temporal = [r for r in resolved if (r.get('resolution') or {}).get('temporal_active')]
+    web_failed = any(r.get('web_failures') for r in resolved)
+    limited = any((r.get('resolution') or {}).get('partial_temporal') or (r.get('resolution') or {}).get('partial_relation_gap') or (r.get('resolution') or {}).get('partial_source_verification') or r.get('presentation_fallback') for r in resolved)
+    if web_failed:
+        verification_banner = {'status':'unverified','title':'Tra cứu Web chưa hoàn tất','message':'Đã bảo toàn căn cứ còn sử dụng được; một số nguồn Web chưa xác minh được.'}
+    elif limited:
+        verification_banner = {'status':'provisional','title':'Một phần thông tin chưa xác minh','message':'Xem giới hạn và căn cứ của từng ý trong câu trả lời.'}
+    elif temporal and all((r.get('resolution') or {}).get('temporal_verified') for r in temporal):
+        verification_banner = {'status':'confirmed','title':'Đã đối chiếu thông tin thời gian','message':'Kết quả chỉ xác nhận đúng đối tượng và mốc được nêu trong câu trả lời.'}
 
     # 4. Clarification Wizard Mapping
     clarification = None
@@ -538,7 +623,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
         if pending_intents:
             needs_clarify = True
             for q_idx, pi in enumerate(pending_intents):
-                pi_label = pi.get("sub_query") or f"Ý {q_idx + 1}"
+                pi_label = pi.get("resolved_query") or pi.get("original_query") or pi.get("sub_query") or f"Ý {q_idx + 1}"
                 if not pending_intent_label:
                     pending_intent_label = pi_label
 
@@ -589,7 +674,7 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                         option_specs.append({
                             "label": "Nhập thông tin làm rõ cho ý này",
                             "requiresInput": True,
-                            "placeholder": pi.get("clarification") or f"Nhập thông tin cụ thể cho ý: {pi_label}...",
+                            "placeholder": pi.get("clarification_question") or pi.get("clarification") or f"Nhập thông tin cụ thể cho ý: {pi_label}...",
                         })
 
                     opts = [
@@ -611,11 +696,11 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
                 clarification_questions.append({
                     "id": str(pi.get("intent_id") or f"intent-{q_idx}"),
                     "label": f"Câu {q_idx + 1}/{len(pending_intents)}",
-                    "question": pi.get("clarification") or f"Làm rõ yêu cầu cho ý: {pi_label}",
+                    "question": pi.get("clarification_question") or pi.get("clarification") or f"Làm rõ yêu cầu cho ý: {pi_label}",
                     "options": opts,
                 })
 
-    elif choices and route in ("refine", "ask"):
+    if not clarification_questions and choices and route in ("refine", "ask"):
         needs_clarify = True
         pending_intent_label = "Lựa chọn phạm vi áp dụng"
         opts = [
@@ -630,6 +715,21 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
             "options": opts,
         })
 
+    if not clarification_questions and raw_out.get("execution_status") == "CLARIFICATION_REQUIRED":
+        question = str(raw_out.get("clarification_question") or "").strip()
+        if question:
+            needs_clarify = True
+            clarification_questions.append({
+                "id": "root-clarification", "label": "Câu 1/1", "question": question,
+                "options": [{"id": "custom", "label": "Nhập câu trả lời", "requiresInput": True, "allowCustomText": True}],
+            })
+
+    if (planner_state.get("pending") or {}).get("switch_query"):
+        needs_clarify = True
+        pending_intent_label = "Xác nhận đổi chủ đề"
+        clarification_questions = [{"id": "switch-confirmation", "label": "Xác nhận",
+                                    "question": planner_state["pending"].get("clarification_question") or "Bạn muốn chuyển sang câu hỏi mới?",
+                                    "options": [{"id": "switch", "label": SWITCH_CONFIRM_LABEL}, {"id": "keep", "label": SWITCH_KEEP_LABEL}]}]
     if needs_clarify and clarification_questions:
         clarification = {
             "status": "pending",
@@ -658,14 +758,17 @@ def map_orchestrator_output(raw_out: dict[str, Any], user_msg: str, conversation
 async def chat_endpoint(request: ChatRequest):
     """Execute Orchestrator.run without blocking the async event loop."""
     try:
-        orch = get_orchestrator()
+        orch = await asyncio.to_thread(get_orchestrator)
     except Exception:
         raise HTTPException(
             status_code=503,
             detail="Dịch vụ phân tích pháp lý AgentLaw chưa sẵn sàng.",
         )
 
-    clean_ctx = (request.conversationContext or "").strip()
+    state = validate_planner_state(request.plannerState)
+    if request.plannerState is not None and state is None:
+        raise HTTPException(status_code=422, detail="Trạng thái hội thoại không hợp lệ.")
+    clean_ctx = build_conversation_context(request.conversationContext, state)
 
     request_id = uuid.uuid4().hex
     runtime_trace = None
@@ -674,46 +777,93 @@ async def chat_endpoint(request: ChatRequest):
         from agents.tracing import RuntimeTrace, set_runtime_trace
         runtime_trace = RuntimeTrace(request_id)
         trace_token = set_runtime_trace(runtime_trace)
-    started = time.perf_counter()
+        runtime_trace.hardware_snapshot("start")
+    from agents.tracing import RuntimeStage
+    from agents.llm import LLMError, ProviderError
+    planner_output = safety_result = raw_result = None
+    def failure(status, detail, error_type):
+        if runtime_trace is None:
+            return HTTPException(status_code=status, detail=detail)
+        runtime_trace.hardware_snapshot("failure")
+        runtime_trace.event("api_failure", status="error", http_status=status, error_type=error_type)
+        return TracedHTTPException(status, detail, {"error_type": error_type,
+            "request_id": request_id, "runtimeTrace": runtime_trace.summary(),
+            "runtimeDebug": jsonable_encoder({"planner": planner_output, "safety": safety_result, "orchestrator": raw_result})})
     try:
-        raw_result = await asyncio.to_thread(
-            orch.run,
-            question=request.message,
-            user_answer=request.userAnswer or "",
-            conversation_context=clean_ctx,
-            planner_state=request.plannerState,
-            query_time=request.queryTime or "",
-        )
+        planner = QueryDecomposer(llm=getattr(getattr(orch, "legal", None), "llm", None))
+        with RuntimeStage("planner"):
+            planner_output = await asyncio.to_thread(
+                planner.plan, request.message, clean_ctx, request.userAnswer or ""
+            )
+        if not isinstance(planner_output, dict) or planner_output.get("planner_error") or planner_output.get("planner_contract") != "unified_v1":
+            raise failure(502, "Không thể lập kế hoạch tra cứu hợp lệ.", "planner_contract")
+        with RuntimeStage("safety_gate"):
+            safety_result = await asyncio.to_thread(
+                scope_safety_gate, planner_output, getattr(getattr(orch, "legal", None), "store", None)
+            )
+        with RuntimeStage("orchestrator"):
+            raw_result = await asyncio.to_thread(
+                orch.run,
+                planner_output=planner_output,
+                safety_result=safety_result,
+                conversation_state=clean_ctx,
+                query_time=request.queryTime or datetime.now(timezone(timedelta(hours=7))).date().isoformat(),
+            )
+    except HTTPException:
+        raise
+    except ProviderError as exc:
+        raise failure(503 if exc.status_code in {429, 503} else 502, "Dịch vụ AI bên ngoài đang không khả dụng.", "provider_error") from exc
+    except LLMError as exc:
+        raise failure(502, "Không thể nhận phản hồi hợp lệ từ dịch vụ AI.", "llm_error") from exc
     except Exception as exc:
-        print(f"[api_server] Error during Orchestrator execution: {exc}", file=sys.stderr)
-        raise HTTPException(
-            status_code=500,
-            detail="Lỗi trong quá trình xử lý suy luận pháp lý.",
-        )
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        raise failure(500, "Lỗi trong quá trình xử lý suy luận pháp lý.", type(exc).__name__) from exc
     finally:
         if trace_token is not None:
             from agents.tracing import reset_runtime_trace
             reset_runtime_trace(trace_token)
 
+    if not isinstance(raw_result, dict) or raw_result.get("execution_status") == "FAILED" or raw_result.get("route") == "error":
+        failed = raw_result if isinstance(raw_result, dict) else {}
+        metadata = failed.get("synthesis_metadata") or {}
+        upstream = metadata.get("upstream_status") or failed.get("upstream_status")
+        if metadata.get("reason") == "provider_error" or failed.get("failure_reason") == "ProviderError":
+            raise failure(503 if upstream in {429, 503} else 502, "Dịch vụ AI bên ngoài đang không khả dụng.", "provider_error")
+        raise failure(500, "Lỗi trong quá trình xử lý suy luận pháp lý.", failed.get("failure_stage", "execution"))
+    mapping_started = time.perf_counter()
+    planner_state = build_next_planner_state(clean_ctx, planner_output, raw_result)
+    raw_result = {**raw_result, "planner_state": planner_state}
     chat_message = map_orchestrator_output(raw_result, request.message, clean_ctx)
 
-    user_turn = f"Người dùng: {request.message}"
-    if request.userAnswer:
-        user_turn += f" (Đã chọn làm rõ: {request.userAnswer})"
-    assistant_turn = f"Trợ lý: {chat_message['content']}"
-
-    if clean_ctx:
-        updated_context = f"{clean_ctx}\n{user_turn}\n{assistant_turn}"
-    else:
-        updated_context = f"{user_turn}\n{assistant_turn}"
+    user_turn = {"role": "user", "content": request.userAnswer or request.message, "answer": request.userAnswer or "", "original_query": request.message}
+    assistant_turn = {"role": "assistant", "content": chat_message['content']}
+    prior_turns = clean_ctx["turns"]
+    updated_context = {
+        **clean_ctx,
+        "schema_version": 1,
+        "session_id": clean_ctx.get("session_id") or uuid.uuid4().hex,
+        "turns": [*prior_turns, user_turn, assistant_turn][-20:],
+        "intent_results": raw_result.get("intent_results") or raw_result.get("per_intent") or [],
+        "evidence": raw_result.get("evidence") or [],
+        "provenance": raw_result.get("provenance") or [],
+        "web_metadata": raw_result.get("web_sources") or [],
+        "temporal": raw_result.get("temporal") or {},
+    }
+    updated_context = build_conversation_context(updated_context, planner_state)
 
     response_payload = {
         "message": chat_message,
         "conversationContext": updated_context,
-        "plannerState": raw_result.get("planner_state"),
+        "plannerState": planner_state,
     }
     if runtime_trace is not None:
+        runtime_trace.hardware_snapshot("end")
+        runtime_trace.event("logical_model_budget", planner_calls=int(planner_output.get("planner_calls", 1)),
+                            synthesis_calls=int((raw_result.get("synthesis_metadata") or {}).get("calls") or 0))
+        runtime_trace.event("api_mapping", duration_ms=(time.perf_counter()-mapping_started)*1000)
         response_payload["runtimeTrace"] = runtime_trace.summary()
+        response_payload["runtimeDebug"] = {"planner": planner_output, "safety": safety_result, "orchestrator": raw_result}
 
     return JSONResponse(content=jsonable_encoder(response_payload))
 
@@ -721,4 +871,4 @@ async def chat_endpoint(request: ChatRequest):
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("api_server:app", host="127.0.0.1", port=8000, reload=True)
+    uvicorn.run(app, host=os.getenv("API_HOST", "127.0.0.1"), port=int(os.getenv("API_PORT", "8000")))

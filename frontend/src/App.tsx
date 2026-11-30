@@ -1,22 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
-import { AlertTriangle, ArrowUp, ChevronDown, Copy, ExternalLink, Globe, Menu, PanelLeft, Plus, Shield, Square, Trash2, X } from 'lucide-react'
+import brandMarkLight from './assets/brand-mark-light.png'
+import brandMarkDark from './assets/brand-mark-dark.png'
+import { ArrowUpRight, Copy, Download, ExternalLink, Globe, Menu, Moon, PanelLeft, Plus, Send, Square, Sun, Trash2, X } from 'lucide-react'
 import { chatService, createEmptySession, requestFingerprint } from './services/chatService'
-import { deleteSession, listSessions, saveSession } from './db/conversations'
-import { mockCitations, sampleQuestions } from './mocks/fixtures'
-import type { ChatMessage, ChatSession, Citation, Evidence, SystemMetadata, TraceStep } from './types/chat'
+import { deleteSession, deleteWizardDraft, getWizardDraft, listSessions, saveSession, saveWizardDraft } from './db/conversations'
+import { sampleQuestions } from './mocks/fixtures'
+import type { ChatMessage, ChatSession, Citation, Evidence, SystemMetadata, WebExtractedItem } from './types/chat'
 import './App.css'
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
-
-function stripCitationDump(content: string, hasEvidences: boolean): string {
-  if (!hasEvidences) return content
-  return content
-    .replace(/\n{0,2}Căn cứ pháp lý\s*[:：][^\n]*/gi, '')
-    .trimEnd()
-}
 
 function preprocessMarkdown(content: string): string {
   return content
@@ -48,9 +43,28 @@ function cleanContextCitation(raw: string): string {
   return clean
 }
 
+// Recognize only the historical UI-generated clarification placeholder.
+// Preserve actual answer text and evidence, including completed clarification replies.
+function visibleAnswerContent(message: ChatMessage): string {
+  if (message.clarification?.status !== 'completed') return message.content
+  const legacyPlaceholder = /^### Đã xác nhận làm rõ\r?\n(?:- \*\*[^\r\n]+\*\*\r?\n)*\r?\n\*Đang gửi phản hồi làm rõ đến (?:AgentLaw|LexAsk)\.\.\.\*\s*$/
+  return legacyPlaceholder.test(message.content) && message.clarification.completedSummary
+    ? ''
+    : message.content.replace(/\r?\n\r?\n\*Đang gửi phản hồi làm rõ đến (?:AgentLaw|LexAsk)\.\.\.\*\s*$/, '')
+}
+
+function renderHighlightedExcerpt(text: string, excerpt?: string) {
+  if (!excerpt) return text
+  const start = text.indexOf(excerpt)
+  if (start < 0) return text
+  const end = start + excerpt.length
+  return <>{text.slice(0, start)}<mark>{text.slice(start, end)}</mark>{text.slice(end)}</>
+}
+
 function hasRealAnswer(message: ChatMessage): boolean {
   if (message.clarification?.status === 'pending') return false
-  const stripped = message.content.trim()
+  const stripped = visibleAnswerContent(message).trim()
+  if (!stripped) return false
   if (stripped.length < 60 && !message.evidences?.length && !message.webContext?.length) return false
   return true
 }
@@ -64,15 +78,6 @@ function isInstructionalOption(label: string, requiresInput?: boolean): boolean 
 // Popover
 // ---------------------------------------------------------------------------
 
-const DEFAULT_INTERNAL_DOCS = [
-  'Luật Doanh nghiệp 59/2020/QH14',
-  'Nghị định 168/2025/NĐ-CP',
-  'Nghị định 296/2026/NĐ-CP',
-  'Luật Quản lý thuế 108/2025/QH15',
-  'Luật Thuế TNDN 67/2025/QH15',
-  'Luật 116/2025/QH15',
-]
-
 function MetadataPopover({
   label,
   isMock,
@@ -84,7 +89,7 @@ function MetadataPopover({
 }) {
   const [open, setOpen] = useState(false)
   const ref = useRef<HTMLDivElement>(null)
-  const docList = documents && documents.length > 0 ? documents : DEFAULT_INTERNAL_DOCS
+  const docList = documents ?? []
 
   useEffect(() => {
     if (!open) return
@@ -110,35 +115,12 @@ function MetadataPopover({
       {open && (
         <div className="metadata-popover" role="tooltip">
           <div className="metadata-popover-title">Phạm vi văn bản pháp lý ({docList.length})</div>
+          {!docList.length && <p>Chưa có thông tin phạm vi văn bản.</p>}
           <ul className="metadata-popover-list">
             {docList.map((doc) => (
               <li key={doc}>{doc}</li>
             ))}
           </ul>
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// Per-message Trace Bar (isolated state per message)
-// ---------------------------------------------------------------------------
-
-function MessageTraceBar({ trace }: { trace: TraceStep[] }) {
-  const [open, setOpen] = useState(false)
-  return (
-    <div className="trace-bar">
-      <button className="trace-toggle" type="button" onClick={() => setOpen((o) => !o)}>
-        <ChevronDown size={14} className={open ? 'rotated' : ''} />
-        <strong>Trace xử lý Agent</strong>
-        <span>{trace.filter((s) => s.status === 'done').length}/{trace.length} bước hoàn thành</span>
-      </button>
-      {open && (
-        <div className="trace-details">
-          {trace.map((step) => (
-            <p key={step.id}>● {step.label}{step.detail ? ` · ${step.detail}` : ''}</p>
-          ))}
         </div>
       )}
     </div>
@@ -158,6 +140,8 @@ function Sidebar({
   open,
   onClose,
   onToggleDesktop,
+  theme,
+  onToggleTheme,
 }: {
   sessions: ChatSession[]
   activeId: string | null
@@ -167,6 +151,8 @@ function Sidebar({
   open: boolean
   onClose: () => void
   onToggleDesktop: () => void
+  theme: 'light' | 'dark'
+  onToggleTheme: () => void
 }) {
   return (
     <aside className={`sidebar ${open ? 'open' : ''}`}>
@@ -175,20 +161,19 @@ function Sidebar({
         <PanelLeft size={18} />
       </button>
       <div className="brand">
-        <div className="brand-mark"><Shield size={16} /></div>
-        <span>AgentLaw</span>
+        <img className="brand-mark" src={theme === 'dark' ? brandMarkDark : brandMarkLight} alt="" />
+        <span>LexAsk</span>
       </div>
       <button className="new-chat" type="button" onClick={onNew}>
         <Plus size={17} />
-        <span>Cuộc hội thoại mới</span>
+        <span>Hội thoại mới</span>
       </button>
-      <div className="history-label">LỊCH SỬ GẦN ĐÂY</div>
+      <div className="history-label">Lịch sử hội thoại</div>
       <div className="history-list">
         {sessions.map((session) => (
           <div
             className={`history-item ${session.id === activeId ? 'active' : ''}`}
             key={session.id}
-            title={session.title}
           >
             <button type="button" className="history-select" onClick={() => onSelect(session.id)}>
               <span>▢</span>
@@ -205,8 +190,12 @@ function Sidebar({
           </div>
         ))}
       </div>
-      <div className="sidebar-storage-info">
-        Lưu trữ cục bộ trên trình duyệt · AgentLaw
+      <div className="sidebar-footer">
+        <button className="theme-toggle" type="button" onClick={onToggleTheme} aria-label={`Chuyển sang giao diện ${theme === 'light' ? 'tối' : 'sáng'}`}>
+          {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+          <span>{theme === 'light' ? 'Chế độ tối' : 'Chế độ sáng'}</span>
+        </button>
+
       </div>
     </aside>
   )
@@ -223,6 +212,7 @@ function Composer({
   onAbort,
   compact = false,
   loading = false,
+  stopping = false,
 }: {
   value: string
   onChange: (value: string) => void
@@ -230,62 +220,59 @@ function Composer({
   onAbort: () => void
   compact?: boolean
   loading?: boolean
+  stopping?: boolean
 }) {
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault()
-      if (!loading && value.trim()) onSend()
+      if (!loading && !stopping && value.trim()) onSend()
     }
   }
 
-  const handleInput = (event: React.ChangeEvent<HTMLTextAreaElement>) => {
-    onChange(event.target.value)
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto'
-      textareaRef.current.style.height = `${Math.min(textareaRef.current.scrollHeight, 160)}px`
-    }
-  }
+  useEffect(() => {
+    const el = textareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`
+  }, [value])
 
   return (
     <div className={compact ? 'composer compact' : 'composer'}>
       <textarea
         ref={textareaRef}
         value={value}
-        onChange={handleInput}
+        onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
-        disabled={loading}
-        rows={compact ? 1 : 2}
-        placeholder={
-          loading
-            ? 'AgentLaw đang tra cứu, vui lòng chờ trong giây lát...'
-            : compact
-              ? 'Nhập câu hỏi tiếp theo (AgentLaw tự gửi ngữ cảnh cũ)...'
-              : 'Nhập câu hỏi pháp luật doanh nghiệp hoặc thuế của bạn...'
-        }
+        disabled={false}
+        rows={1}
+        aria-label="Nhập câu hỏi"
+        placeholder="Nhập câu hỏi của bạn..."
       />
-      {!compact && <div className="composer-hint">Enter để gửi · Shift + Enter để xuống dòng</div>}
+
 
       {loading ? (
         <button
           className="send-button abort-button"
           type="button"
           onClick={onAbort}
-          aria-label="Dừng truy vấn"
-          title="Dừng truy vấn"
+          disabled={stopping}
+          aria-label="Dừng tạo câu trả lời"
+          title="Dừng tạo câu trả lời"
         >
-          <Square size={16} />
+          <Square size={12} fill="currentColor" />
         </button>
       ) : (
         <button
           className="send-button"
           type="button"
           onClick={onSend}
-          disabled={!value.trim()}
+          disabled={!value.trim() || stopping}
           aria-label="Gửi câu hỏi"
         >
-          <ArrowUp size={18} />
+          <Send size={16} />
         </button>
       )}
     </div>
@@ -296,167 +283,56 @@ function Composer({
 // Clarification Wizard
 // ---------------------------------------------------------------------------
 
-function ClarificationWizard({
-  message,
-  onConfirm,
-  onSkip,
-  disabled,
-}: {
+function ClarificationWizard({ message, onConfirm, disabled }: {
   message: ChatMessage
-  onConfirm: (msg: ChatMessage, userAnswerPayload: string, displaySummary: string) => void
-  onSkip: (msg: ChatMessage) => void
+  onConfirm: (msg: ChatMessage, payload: string, summary: string) => void
   disabled: boolean
 }) {
-  const clarification = message.clarification!
-  const [index, setIndex] = useState(0)
+  const questions = message.clarification!.questions
+  const draftKey = `${message.id}|${questions.map((q) => q.id).join(',')}`
   const [selectedOptionIds, setSelectedOptionIds] = useState<Record<string, string>>({})
-  const [answers, setAnswers] = useState<Record<string, string>>({})
   const [customTexts, setCustomTexts] = useState<Record<string, string>>({})
-  const [placeholders, setPlaceholders] = useState<Record<string, string>>({})
-  const customInputRef = useRef<HTMLTextAreaElement>(null)
-
-  const totalQ = clarification.questions.length
-  const question = clarification.questions[index]
-  if (!question) return null
-
-  const handleOptionClick = (option: {
-    id: string
-    label: string
-    allowCustomText?: boolean
-    requiresInput?: boolean
-    placeholder?: string
-  }) => {
-    const needsDetailInput = Boolean(option.allowCustomText) || isInstructionalOption(option.label, option.requiresInput)
-    setSelectedOptionIds((prev) => ({ ...prev, [question.id]: option.id }))
-    if (needsDetailInput) {
-      setAnswers((prev) => ({ ...prev, [question.id]: '' }))
-      setPlaceholders((prev) => ({
-        ...prev,
-        [question.id]: option.placeholder || `Nhập chi tiết cho "${option.label}" (ví dụ: Thuế GTGT, doanh nghiệp; hoặc Luật 59/2020/QH14)...`,
-      }))
-      window.setTimeout(() => customInputRef.current?.focus(), 0)
-    } else {
-      setAnswers((prev) => ({ ...prev, [question.id]: option.label }))
-      setCustomTexts((prev) => ({ ...prev, [question.id]: '' }))
-    }
+  const [ready, setReady] = useState(false)
+  const [storageError, setStorageError] = useState(false)
+  useEffect(() => {
+    let active = true
+    void getWizardDraft(draftKey).then((draft) => {
+      if (!active) return
+      setSelectedOptionIds(draft?.selectedOptionIds ?? {})
+      setCustomTexts(draft?.customTexts ?? {})
+      setReady(true)
+    }).catch(() => { if (active) { setStorageError(true); setReady(true) } })
+    return () => { active = false }
+  }, [draftKey])
+  useEffect(() => {
+    if (ready) void saveWizardDraft(draftKey, { index: 0, selectedOptionIds, customTexts }).catch(() => setStorageError(true))
+  }, [ready, draftKey, selectedOptionIds, customTexts])
+  const resolved = (q: typeof questions[number]) => {
+    const option = q.options.find((o) => o.id === selectedOptionIds[q.id])
+    if (!option || option.allowCustomText || isInstructionalOption(option.label, option.requiresInput)) return (customTexts[q.id] ?? '').trim()
+    return option.label
   }
-
-  const resolvedAnswer = (qId: string): string => {
-    if (answers[qId] === '') return (customTexts[qId] ?? '').trim()
-    return (answers[qId] ?? '').trim()
+  const items = questions.map(resolved)
+  const confirm = () => {
+    if (!ready || disabled || !items.length || items.some((v) => !v)) return
+    onConfirm(message, items.length === 1 ? items[0] : items.map((v, i) => `${i + 1}) ${v}`).join('\n'), questions.length === 1 ? items[0] : questions.map((q, i) => `${q.question}: ${items[i]}`).join('; '))
   }
-
-  const allAnswered = clarification.questions.every((q) => resolvedAnswer(q.id) !== '')
-  const canProceed = resolvedAnswer(question.id) !== ''
-  const showDetailBox =
-    answers[question.id] === '' || Boolean(customTexts[question.id])
-
-  const handleConfirm = () => {
-    if (!allAnswered || disabled) return
-    const items = clarification.questions.map((q) => resolvedAnswer(q.id))
-    const payload =
-      clarification.questions.length === 1
-        ? items[0]
-        : items.map((ans, idx) => `${idx + 1}) ${ans}`).join('\n')
-    const displaySummary = clarification.questions
-      .map((q, idx) => `${q.label || `Ý ${idx + 1}`}: ${items[idx]}`)
-      .join('; ')
-    onConfirm(message, payload, displaySummary)
-  }
-
-  return (
-    <div className="clarification-card">
-      <div className="clarification-summary">
-        ✓ Ý hỏi đã đủ dữ kiện · Cần làm rõ: {clarification.pendingIntentLabel}
-      </div>
-      <div className="clarification-progress">
-        {clarification.questions.map((q, i) => (
-          <button
-            type="button"
-            key={q.id}
-            className={`progress-step ${i === index ? 'active' : ''} ${resolvedAnswer(q.id) ? 'complete' : ''}`}
-            onClick={() => setIndex(i)}
-          >
-            {resolvedAnswer(q.id) ? '✓' : i === index ? '●' : ''} {q.label}
-          </button>
-        ))}
-      </div>
-
-      <div className="wizard-question">
-        <h3>{question.question}</h3>
-        <p>
-          {showDetailBox
-            ? 'Vui lòng nhập nội dung cụ thể vào ô bên dưới để kích hoạt nút xác nhận.'
-            : `Hoàn tất đủ ${totalQ} câu để kích hoạt nút xác nhận.`}
-        </p>
+  return <div className={`clarification-card ${questions.length === 1 ? 'quick-clarification' : ''}`}>
+    <div className="clarification-summary">Cần làm rõ {questions.length > 1 ? `${questions.length} thông tin` : 'thông tin'} trước khi tiếp tục.</div>
+    {questions.map((q, i) => {
+      const option = q.options.find((o) => o.id === selectedOptionIds[q.id])
+      const custom = !option || option.allowCustomText || isInstructionalOption(option.label, option.requiresInput)
+      return <div className="wizard-question" key={q.id}>
+        <h3>{questions.length > 1 ? `${i + 1}. ` : ''}{q.question}</h3>
         <div className="wizard-options">
-          {question.options.map((option) => {
-            const isSelected = selectedOptionIds[question.id] === option.id
-            return (
-              <button
-                type="button"
-                key={option.id}
-                className={`wizard-option ${isSelected ? 'selected' : ''}`}
-                onClick={() => handleOptionClick(option)}
-              >
-                <span className="radio-mark" />
-                <span>
-                  <strong>{option.label}</strong>
-                  {option.description && <small>{option.description}</small>}
-                </span>
-              </button>
-            )
-          })}
-          {showDetailBox && (
-            <textarea
-              ref={customInputRef}
-              className="custom-answer"
-              value={customTexts[question.id] ?? ''}
-              onFocus={() => setAnswers((prev) => ({ ...prev, [question.id]: '' }))}
-              onChange={(e) => {
-                const val = e.target.value
-                setCustomTexts((prev) => ({ ...prev, [question.id]: val }))
-                setAnswers((prev) => ({ ...prev, [question.id]: '' }))
-              }}
-              placeholder={placeholders[question.id] || 'Nhập trường hợp cụ thể...'}
-            />
-          )}
-        </div>
-
-        <div className="wizard-actions">
-          {index > 0 && (
-            <button type="button" className="wizard-back" onClick={() => setIndex((i) => i - 1)}>
-              ← Quay lại Câu {index}/{totalQ}
-            </button>
-          )}
-          {index < totalQ - 1 ? (
-            <button
-              type="button"
-              className="wizard-next"
-              disabled={!canProceed}
-              onClick={() => setIndex((i) => i + 1)}
-            >
-              Tiếp tục
-            </button>
-          ) : (
-            <button type="button" className="wizard-skip" onClick={() => onSkip(message)}>
-              Bỏ qua
-            </button>
-          )}
-          {index === totalQ - 1 && (
-            <button
-              type="button"
-              className="wizard-confirm"
-              disabled={!allAnswered || disabled}
-              onClick={handleConfirm}
-            >
-              ✓ Xác nhận ({totalQ}/{totalQ})
-            </button>
-          )}
+          {q.options.map((o) => <button type="button" key={o.id} disabled={!ready || disabled} aria-pressed={option?.id === o.id} className={`wizard-option ${option?.id === o.id ? 'selected' : ''}`} onClick={() => { setSelectedOptionIds((prev) => ({ ...prev, [q.id]: o.id })); setCustomTexts((prev) => ({ ...prev, [q.id]: '' })); if (questions.length === 1 && !o.allowCustomText && !isInstructionalOption(o.label, o.requiresInput)) onConfirm(message, o.label, o.label) }}><span className="radio-mark"/><span><strong>{o.label}</strong>{o.description && <small>{o.description}</small>}</span></button>)}
+          {(custom && (questions.length > 1 || !!option || !q.options.length)) && <textarea className="custom-answer" aria-label={q.question} disabled={!ready || disabled} value={customTexts[q.id] ?? ''} onChange={(e) => setCustomTexts((prev) => ({ ...prev, [q.id]: e.target.value }))} placeholder={option?.placeholder || 'Nhập câu trả lời của bạn...'}/>}
         </div>
       </div>
-    </div>
-  )
+    })}
+    {questions.length === 1 && <p className="clarification-hint">Bạn cũng có thể nhập câu trả lời bên dưới.</p>}
+    {(questions.length > 1 || questions.some((q) => !q.options.length || q.options.some((o) => o.id === selectedOptionIds[q.id] && (o.allowCustomText || isInstructionalOption(o.label, o.requiresInput))))) && <div className="wizard-question"><div className="wizard-actions"><button className="wizard-confirm" type="button" disabled={!ready || disabled || !items.length || items.some((v) => !v)} onClick={confirm}>Xác nhận ({items.filter(Boolean).length}/{questions.length})</button></div>{storageError && <p>Không thể lưu bản nháp trên thiết bị này.</p>}</div>}
+  </div>
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +370,7 @@ function CitationDrawerContent({
           <span className="status-context">⚖ Quan hệ pháp lý</span>
         ) : (
           <span className={citation.effectiveStatus === 'confirmed' ? 'status-confirmed' : 'status-provisional'}>
-            ● {citation.effectiveStatus === 'confirmed' ? 'Còn hiệu lực' : 'Cần đối chiếu hiệu lực'}
+            ● {citation.effectiveStatus === 'confirmed' ? 'Hiệu lực đã xác minh' : 'Cần đối chiếu hiệu lực'}
           </span>
         )}
         {effectiveDateBadge && (
@@ -509,18 +385,7 @@ function CitationDrawerContent({
         <div className="drawer-excerpt">
           <strong>Nguyên văn trọng tâm</strong>
           <p>
-            {citation.highlightedExcerpt
-              ? cleanExcerpt
-                  .replace(citation.highlightedExcerpt, `<<${citation.highlightedExcerpt}>>`)
-                  .split('<<')
-                  .map((part, index) =>
-                    part.endsWith('>>') ? (
-                      <mark key={index}>{part.slice(0, -2)}</mark>
-                    ) : (
-                      <span key={index}>{part}</span>
-                    ),
-                  )
-              : cleanExcerpt}
+            {renderHighlightedExcerpt(cleanExcerpt, citation.highlightedExcerpt)}
           </p>
         </div>
       )}
@@ -549,8 +414,8 @@ function CitationDrawerContent({
         </div>
       )}
 
-      {citation.sourceUrl && (
-        <a className="source-link" href={citation.sourceUrl} target="_blank" rel="noreferrer">Mở nguồn gốc VBPL ↗</a>
+      {safeExternalUrl(citation.sourceUrl) && (
+        <a className="source-link" href={safeExternalUrl(citation.sourceUrl)} target="_blank" rel="noreferrer">Mở nguồn gốc VBPL ↗</a>
       )}
     </div>
   )
@@ -560,15 +425,79 @@ function CitationDrawerContent({
 // App
 // ---------------------------------------------------------------------------
 
+function safeExternalUrl(value?: string) {
+  try { const url = new URL(value ?? ''); return ['https:', 'http:'].includes(url.protocol) ? url.href : undefined } catch { return undefined }
+}
+
+function SourceFavicon({ url }: { url: string }) {
+  const [failed, setFailed] = useState(false)
+  const safe = safeExternalUrl(url)
+  if (!safe || failed) return <Globe size={14} />
+  return <img className="source-favicon" src={new URL('/favicon.ico', safe).href} alt="" loading="lazy" referrerPolicy="no-referrer" onError={() => setFailed(true)} />
+}
+
+function SourceCluster({ items }: { items: WebExtractedItem[] }) {
+  const unique = new Map<string, string>()
+  for (const item of items) {
+    const safe = safeExternalUrl(item.url)
+    if (safe) unique.set(new URL(safe).hostname, safe)
+  }
+  return <span className="source-cluster">{Array.from(unique.entries()).slice(0, 3).map(([domain, url]) => <SourceFavicon key={domain} url={url} />)}</span>
+}
+
+function WebDrawer({ items }: { items: WebExtractedItem[] }) {
+  return <div className="web-drawer-list"><p className="web-drawer-note">Nguồn bên ngoài cần được đối chiếu với văn bản gốc trước khi áp dụng.</p>{items.map(item => <div className="web-source-row" key={item.id}>
+    <div className="web-source-domain"><SourceFavicon url={item.url}/><span>{item.sourceDomain}</span>{item.date && <small>{item.date}</small>}</div>
+    {safeExternalUrl(item.url) ? <a href={safeExternalUrl(item.url)} target="_blank" rel="noreferrer">{item.title}<ExternalLink size={13}/></a> : <span>{item.title}</span>}
+    {(!!item.extractedPoints?.length || item.warning || item.authorityTier === 'official') && <details><summary>Thông tin nguồn</summary>{item.sourceRole === 'legal_text' ? <p>Văn bản pháp luật từ nguồn chính thức</p> : <p>Nguồn tham khảo{item.authorityTier === 'official' ? ' từ cổng cơ quan nhà nước' : ''}</p>}{item.extractedPoints?.map((point, i) => <p key={i}>{point}</p>)}{item.warning && <p>{item.warning}</p>}</details>}
+  </div>)}</div>
+}
+
 function App() {
   const [sessions, setSessions] = useState<ChatSession[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
-  const [input, setInput] = useState('')
+  const [composerDrafts, setComposerDrafts] = useState<Record<string, string>>({})
+  const editedDrafts = useRef(new Set<string>())
+  const currentDrafts = useRef<Record<string, string>>({})
+  const draftId = activeId ?? 'home'
+  const input = composerDrafts[draftId] ?? ''
+  const updateDraft = (id: string, value: string) => {
+    editedDrafts.current.add(id)
+    currentDrafts.current[id] = value
+    setComposerDrafts((prev) => ({ ...prev, [id]: value }))
+    void saveWizardDraft(`composer:${id}`, { index: 0, selectedOptionIds: {}, customTexts: { text: value } }).catch(console.error)
+  }
+  const setInput = (value: string) => updateDraft(draftId, value)
+  useEffect(() => {
+    let active = true
+    void getWizardDraft(`composer:${draftId}`).then((draft) => {
+      if (active && !editedDrafts.current.has(draftId)) {
+        currentDrafts.current[draftId] = draft?.customTexts.text ?? ''
+        setComposerDrafts((prev) => ({ ...prev, [draftId]: currentDrafts.current[draftId] }))
+      }
+    }).catch(console.error)
+    return () => { active = false }
+  }, [draftId])
   const [loadingControllers, setLoadingControllers] = useState<Record<string, AbortController>>({})
+  const [stoppingSessions, setStoppingSessions] = useState<Record<string, boolean>>({})
+  const [stoppedSessions, setStoppedSessions] = useState<Record<string, { question: string; answer?: string }>>({})
+  const busySessions = useRef(new Set<string>())
+  const requestVersions = useRef<Record<string, number>>({})
+  const requestQuestions = useRef<Record<string, string>>({})
+  const requestAnswers = useRef<Record<string, string>>({})
+  const cancelledRequests = useRef<Set<string>>(new Set())
   const inFlightFingerprints = useRef<Set<string>>(new Set())
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try { return (localStorage.getItem('lexask-theme') as 'light' | 'dark') || 'light' } catch { return 'light' }
+  })
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [metadata, setMetadata] = useState<SystemMetadata | null>(null)
+  const [drawerMessage, setDrawerMessage] = useState<ChatMessage | null>(null)
+  const [originalCollapsed, setOriginalCollapsed] = useState(false)
+  const [drawerKind, setDrawerKind] = useState<'legal' | 'web' | null>(null)
+  const originalRef = useRef<HTMLDivElement>(null)
+  const chatScrollRef = useRef<HTMLElement>(null)
   const [selectedCitation, setSelectedCitation] = useState<Citation | null>(null)
   const [selectedCitationIsContext, setSelectedCitationIsContext] = useState(false)
   const [copiedId, setCopiedId] = useState<string | null>(null)
@@ -576,13 +505,41 @@ function App() {
   const booted = useRef(false)
 
   useEffect(() => {
+    document.documentElement.dataset.theme = theme
+    try { localStorage.setItem('lexask-theme', theme) } catch { /* storage unavailable */ }
+  }, [theme])
+
+  useEffect(() => {
     if (booted.current) return
     booted.current = true
-    void listSessions().then(setSessions)
+    void listSessions().then((loaded) => {
+      const normalized = loaded.filter(session => session.messages.length > 0).map((session) => {
+        const firstQuestion = session.messages.find((message) => message.role === 'user')?.content?.trim()
+        const fallbackTitle = firstQuestion ? (firstQuestion.length > 38 ? `${firstQuestion.slice(0, 38)}…` : firstQuestion) : 'Cuộc trò chuyện mới'
+        return {
+          ...session,
+          title: session.title && session.title.trim().length > 1 && session.title.trim() !== 'N...'
+            ? session.title
+            : fallbackTitle,
+        }
+      })
+      setSessions(normalized)
+      normalized.forEach((session) => { if (session.title !== loaded.find((item) => item.id === session.id)?.title) void saveSession(session) })
+    })
     void chatService.getSystemMetadata().then(setMetadata)
   }, [])
 
   const activeLoading = activeId !== null && activeId in loadingControllers
+  const activeStopping = activeId !== null && Boolean(stoppingSessions[activeId])
+  const activeStopped = activeId !== null && Boolean(stoppedSessions[activeId])
+  const retryInterrupted = () => {
+    const stopped = activeId ? stoppedSessions[activeId] : undefined
+    if (stopped?.question) {
+      const pending = activeSession ? [...activeSession.messages].reverse().find((m) => m.clarification?.status === 'pending') : undefined
+      if (pending && stopped.answer) void confirmClarification(pending, stopped.answer, stopped.answer)
+      else void sendQuestion(stopped.question, activeId ?? undefined)
+    }
+  }
   const activeSession = sessions.find((s) => s.id === activeId) ?? null
 
   const persist = async (session: ChatSession) => {
@@ -593,26 +550,32 @@ function App() {
   const selectSession = (id: string) => {
     setActiveId(id)
     setSelectedCitation(null)
+    setDrawerKind(null)
+    setDrawerMessage(null)
     setSidebarOpen(false)
   }
 
   const createSession = () => {
-    const session = createEmptySession()
-    void persist(session)
-    setActiveId(session.id)
+    setActiveId(null)
     setSelectedCitation(null)
-    setInput('')
+    setDrawerKind(null)
+    setDrawerMessage(null)
+    updateDraft('home', '')
     setSidebarOpen(false)
   }
 
   const deleteSessionById = async (id: string) => {
+    if (busySessions.current.has(id)) return
     await deleteSession(id)
+    await deleteWizardDraft(`composer:${id}`).catch(() => undefined)
     setSessions((current) => {
       const remaining = current.filter((s) => s.id !== id)
       if (activeId === id) {
         const next = remaining[0]
         setActiveId(next ? next.id : null)
         setSelectedCitation(null)
+    setDrawerKind(null)
+    setDrawerMessage(null)
       }
       return remaining
     })
@@ -620,12 +583,12 @@ function App() {
 
   const abortSession = (sessionId: string) => {
     const controller = loadingControllers[sessionId]
-    if (controller) controller.abort()
-    setLoadingControllers((prev) => {
-      const next = { ...prev }
-      delete next[sessionId]
-      return next
-    })
+    if (!controller || stoppingSessions[sessionId]) return
+    const requestKey = `${sessionId}:${requestVersions.current[sessionId] ?? 0}`
+    cancelledRequests.current.add(requestKey)
+    setStoppingSessions((prev) => ({ ...prev, [sessionId]: true }))
+    setStoppedSessions((prev) => ({ ...prev, [sessionId]: { question: requestQuestions.current[requestKey] ?? '', answer: requestAnswers.current[requestKey] } }))
+    controller.abort()
   }
 
   const handleAbort = () => {
@@ -641,13 +604,27 @@ function App() {
       : activeSession
 
     if (!session) {
+      if (busySessions.current.has('home')) return
       session = createEmptySession()
-      session.title = text.length > 38 ? `${text.slice(0, 38)}…` : text
+      session.title = text
     }
 
+    const pending = [...session.messages].reverse().find((m) => m.clarification?.status === 'pending')
+    if (pending && session.id === activeId) {
+      await confirmClarification(pending, text, text, true)
+      return
+    }
     const targetSessionId = session.id
+    if (busySessions.current.has(targetSessionId)) return
+    busySessions.current.add(targetSessionId)
+    if (!activeSession) busySessions.current.add('home')
+    setStoppedSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
+    setStoppingSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
+    const requestVersion = (requestVersions.current[targetSessionId] ?? 0) + 1
+    requestVersions.current[targetSessionId] = requestVersion
+    const requestKey = `${targetSessionId}:${requestVersion}`
+    requestQuestions.current[requestKey] = text
     const fingerprint = `${targetSessionId}|${requestFingerprint(text, '', 'question')}`
-    if (targetSessionId in loadingControllers || inFlightFingerprints.current.has(fingerprint)) return
     inFlightFingerprints.current.add(fingerprint)
 
     const userMessage: ChatMessage = {
@@ -656,61 +633,42 @@ function App() {
       content: text,
       createdAt: Date.now(),
     }
-    const clearedMessages = session.messages.map((m) =>
-      m.clarification?.status === 'pending'
-        ? { ...m, clarification: { ...m.clarification, status: 'completed' as const } }
-        : m,
-    )
     const nextSession: ChatSession = {
       ...session,
-      plannerState: null,
       title:
         session.messages.length === 0
-          ? text.length > 38
-            ? `${text.slice(0, 38)}…`
-            : text
+          ? text
           : session.title,
-      messages: [...clearedMessages, userMessage],
+      messages: [...session.messages, userMessage],
       updatedAt: Date.now(),
     }
-    await persist(nextSession)
     setActiveId(targetSessionId)
-    setInput('')
+    updateDraft(draftId, '')
+    if (draftId !== targetSessionId) updateDraft(targetSessionId, '')
 
     const controller = new AbortController()
     setLoadingControllers((prev) => ({ ...prev, [targetSessionId]: controller }))
 
     try {
+      await persist(nextSession)
       const answer = await chatService.sendMessage(nextSession, text, undefined, controller.signal)
+      if (cancelledRequests.current.has(requestKey) || requestVersions.current[targetSessionId] !== requestVersion) return
       const latestSession = await import('./db/conversations').then((m) =>
         m.getSession(targetSessionId),
       )
+      if (cancelledRequests.current.has(requestKey) || requestVersions.current[targetSessionId] !== requestVersion) return
       const baseMessages = latestSession?.messages ?? nextSession.messages
       const completed: ChatSession = {
         ...(latestSession ?? nextSession),
         conversationContext: nextSession.conversationContext,
         plannerState: nextSession.plannerState,
-        messages: [...baseMessages, answer],
+        messages: [...baseMessages, answer.clarification ? { ...answer, clarificationOriginalQuestion: text } : answer],
         updatedAt: Date.now(),
       }
       await persist(completed)
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        const abortedMsg: ChatMessage = {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: 'Đã dừng truy vấn theo yêu cầu.',
-          createdAt: Date.now(),
-        }
-        const latestSession = await import('./db/conversations').then((m) =>
-          m.getSession(targetSessionId),
-        )
-        const baseMessages = latestSession?.messages ?? nextSession.messages
-        await persist({
-          ...(latestSession ?? nextSession),
-          messages: [...baseMessages, abortedMsg],
-          updatedAt: Date.now(),
-        })
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        setStoppedSessions((prev) => ({ ...prev, [targetSessionId]: { question: requestQuestions.current[requestKey] ?? text } }))
         return
       }
       const errMsg = err instanceof Error ? err.message : String(err)
@@ -730,12 +688,18 @@ function App() {
         updatedAt: Date.now(),
       })
     } finally {
+      busySessions.current.delete(targetSessionId)
+      if (!activeSession) busySessions.current.delete('home')
       inFlightFingerprints.current.delete(fingerprint)
+      delete requestQuestions.current[requestKey]
+      delete requestAnswers.current[requestKey]
+      cancelledRequests.current.delete(requestKey)
       setLoadingControllers((prev) => {
         const next = { ...prev }
         delete next[targetSessionId]
         return next
       })
+      setStoppingSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
     }
   }
 
@@ -743,9 +707,11 @@ function App() {
     message: ChatMessage,
     userAnswerPayload: string,
     displaySummary: string,
+    fromComposer = false,
   ) => {
     if (!activeSession) return
     const targetSessionId = activeSession.id
+    if (busySessions.current.has(targetSessionId) || message.clarification?.status !== 'pending') return
     const msgIdx = activeSession.messages.findIndex((m) => m.id === message.id)
     const precedingUserMsg = (
       msgIdx > 0 ? activeSession.messages.slice(0, msgIdx) : activeSession.messages
@@ -753,34 +719,25 @@ function App() {
       .slice()
       .reverse()
       .find((m) => m.role === 'user')
-    const originalQuestion = precedingUserMsg?.content ?? ''
+    const originalQuestion = message.clarificationOriginalQuestion ?? precedingUserMsg?.content ?? ''
+    if (!originalQuestion || msgIdx < 0) return
+    busySessions.current.add(targetSessionId)
+    setStoppedSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
+    setStoppingSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
+    const requestVersion = (requestVersions.current[targetSessionId] ?? 0) + 1
+    requestVersions.current[targetSessionId] = requestVersion
+    const requestKey = `${targetSessionId}:${requestVersion}`
+    requestQuestions.current[requestKey] = originalQuestion
+    requestAnswers.current[requestKey] = userAnswerPayload
     const fingerprint = `${targetSessionId}|${requestFingerprint(
       originalQuestion,
       userAnswerPayload,
       'clarification',
     )}`
-    if (targetSessionId in loadingControllers || inFlightFingerprints.current.has(fingerprint)) return
     inFlightFingerprints.current.add(fingerprint)
 
-    const summaryItems = displaySummary.split('; ')
-    const completedMsg: ChatMessage = {
-      ...message,
-      content: `### Đã xác nhận làm rõ\n${summaryItems.map((s) => `- **${s}**`).join('\n')}\n\n*Đang gửi phản hồi làm rõ đến AgentLaw...*`,
-      evidences: undefined,
-      citations: undefined,
-      webContext: undefined,
-      clarification: {
-        ...message.clarification!,
-        status: 'completed' as const,
-        completedSummary: displaySummary,
-      },
-    }
-    const nextSession: ChatSession = {
-      ...activeSession,
-      messages: activeSession.messages.map((m) => (m.id === message.id ? completedMsg : m)),
-      updatedAt: Date.now(),
-    }
-    await persist(nextSession)
+    const nextSession: ChatSession = { ...activeSession }
+    if (fromComposer) updateDraft(targetSessionId, '')
 
     const controller = new AbortController()
     setLoadingControllers((prev) => ({ ...prev, [targetSessionId]: controller }))
@@ -792,36 +749,30 @@ function App() {
         userAnswerPayload,
         controller.signal,
       )
+      if (cancelledRequests.current.has(requestKey) || requestVersions.current[targetSessionId] !== requestVersion) return
       const latestSession = await import('./db/conversations').then((m) =>
         m.getSession(targetSessionId),
       )
-      const baseMessages = latestSession?.messages ?? nextSession.messages
+      if (cancelledRequests.current.has(requestKey) || requestVersions.current[targetSessionId] !== requestVersion) return
+      const baseMessages = latestSession?.messages ?? activeSession.messages
+      const completedMessages = baseMessages.map((m) => m.id === message.id && m.clarification ? {
+        ...m, clarification: { ...m.clarification, status: 'completed' as const, completedSummary: displaySummary },
+      } : m)
+      const userReply: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: displaySummary, createdAt: Date.now() }
       await persist({
         ...(latestSession ?? nextSession),
         conversationContext: nextSession.conversationContext,
         plannerState: nextSession.plannerState,
-        messages: [...baseMessages, answer],
+        messages: [...completedMessages, userReply, answer.clarification ? { ...answer, clarificationOriginalQuestion: originalQuestion } : answer],
         updatedAt: Date.now(),
       })
+      void deleteWizardDraft(`${message.id}|${message.clarification!.questions.map((q) => q.id).join(',')}`).catch(console.error)
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        const abortedMsg: ChatMessage = {
-          id: crypto.randomUUID(),
-          role: 'assistant',
-          content: 'Đã dừng truy vấn theo yêu cầu.',
-          createdAt: Date.now(),
-        }
-        const latestSession = await import('./db/conversations').then((m) =>
-          m.getSession(targetSessionId),
-        )
-        const baseMessages = latestSession?.messages ?? nextSession.messages
-        await persist({
-          ...(latestSession ?? nextSession),
-          messages: [...baseMessages, abortedMsg],
-          updatedAt: Date.now(),
-        })
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        setStoppedSessions((prev) => ({ ...prev, [targetSessionId]: { question: originalQuestion, answer: userAnswerPayload } }))
         return
       }
+      if (fromComposer && !currentDrafts.current[targetSessionId]) updateDraft(targetSessionId, userAnswerPayload)
       const errMsg = err instanceof Error ? err.message : String(err)
       const errorMsg: ChatMessage = {
         id: crypto.randomUUID(),
@@ -839,33 +790,18 @@ function App() {
         updatedAt: Date.now(),
       })
     } finally {
+      busySessions.current.delete(targetSessionId)
       inFlightFingerprints.current.delete(fingerprint)
+      delete requestQuestions.current[requestKey]
+      delete requestAnswers.current[requestKey]
+      cancelledRequests.current.delete(requestKey)
       setLoadingControllers((prev) => {
         const next = { ...prev }
         delete next[targetSessionId]
         return next
       })
+      setStoppingSessions((prev) => { const next = { ...prev }; delete next[targetSessionId]; return next })
     }
-  }
-
-  const skipClarification = (message: ChatMessage) => {
-    if (!activeSession) return
-    const intentLabel =
-      message.clarification?.pendingIntentLabel ?? message.clarification?.questions[0]?.question ?? 'ý con này'
-    const skippedMsg: ChatMessage = {
-      ...message,
-      content: `Đã bỏ qua bước làm rõ cho ý: **${intentLabel}** — Chưa đủ dữ kiện pháp lý để kết luận, hệ thống chỉ giữ lại phần trả lời của ý đã đủ căn cứ phía trên.`,
-      clarification: message.clarification
-        ? { ...message.clarification, status: 'completed' as const }
-        : undefined,
-    }
-    const nextSession: ChatSession = {
-      ...activeSession,
-      plannerState: null,
-      messages: activeSession.messages.map((m) => (m.id === message.id ? skippedMsg : m)),
-      updatedAt: Date.now(),
-    }
-    void persist(nextSession)
   }
 
   const copyAnswer = async (id: string, content: string) => {
@@ -884,30 +820,45 @@ function App() {
     await chatService.exportToDocx(message.id, message.content)
   }
 
-  const openEvidence = (evidence: Evidence) => {
+  const closeDrawer = () => { setDrawerKind(null); setDrawerMessage(null); setSelectedCitation(null) }
+  useEffect(() => {
+    if (!drawerKind) return
+    const handler = (event: KeyboardEvent) => { if (event.key === 'Escape') { setDrawerKind(null); setDrawerMessage(null); setSelectedCitation(null) } }
+    window.addEventListener('keydown', handler)
+    return () => window.removeEventListener('keydown', handler)
+  }, [drawerKind])
+  useEffect(() => {
+    if (chatScrollRef.current) chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight
+  }, [activeId, activeSession?.messages.length, activeLoading, activeStopped])
+  const openEvidence = (message: ChatMessage, evidence: Evidence) => {
     const isCtx = evidence.type === 'context'
     const cleanedExcerpt = evidence.excerpt
       ? isCtx
         ? cleanContextCitation(evidence.excerpt)
         : evidence.excerpt
       : null
-    const citation = mockCitations.find((item) => item.id === evidence.id) ?? {
+    const backendCitation = message.citations?.find((item) => item.id === evidence.id || item.evidence_id === evidence.id)
+    const citation = backendCitation ?? {
       id: evidence.id,
       title: evidence.title,
       documentName: isCtx ? cleanContextCitation(evidence.citation) : evidence.citation,
-      sourceLabel: evidence.source === 'vbpl' ? 'CSDL VBPL' : 'Kho nội bộ',
+      sourceLabel: evidence.source === 'vbpl' ? 'CSDL VBPL' : evidence.source === 'web' ? 'Nguồn Web' : evidence.source === 'internal' ? 'Kho nội bộ' : 'Nguồn chưa xác định',
       effectiveStatus: evidence.effectiveStatus ?? 'unknown',
       excerpt: cleanedExcerpt,
       highlightedExcerpt: evidence.title,
       sourceUrl: evidence.sourceUrl,
       relations: evidence.relations,
     }
+    setDrawerMessage(message)
+    setDrawerKind('legal')
+    setOriginalCollapsed(false)
     setSelectedCitation(citation)
+    setCopiedCitation(false)
     setSelectedCitationIsContext(isCtx)
   }
 
   return (
-    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${selectedCitation ? 'drawer-open' : ''}`}>
+    <div className={`app-shell ${sidebarCollapsed ? 'sidebar-collapsed' : ''} ${drawerKind ? `drawer-open drawer-${drawerKind}-open` : ''}`}>
       <Sidebar
         sessions={sessions}
         activeId={activeId}
@@ -917,6 +868,8 @@ function App() {
         open={sidebarOpen}
         onClose={() => setSidebarOpen(false)}
         onToggleDesktop={() => setSidebarCollapsed(true)}
+        theme={theme}
+        onToggleTheme={() => setTheme((current) => current === 'light' ? 'dark' : 'light')}
       />
 
       <main className="main-area">
@@ -927,22 +880,25 @@ function App() {
               <PanelLeft size={18} />
             </button>
           )}
-          <div className="header-title">AgentLaw</div>
+          <div className="header-title">LexAsk</div>
           <div className="header-status">
-            <MetadataPopover
-              label={metadata?.internalDataLabel ?? 'Dữ liệu nội bộ'}
-              isMock={metadata?.isMock ?? false}
-              documents={metadata?.internalDocuments}
-            />
-            <div className="ready-status"><span className="ready-dot" />Sẵn sàng</div>
+            {metadata?.readiness === 'offline' ? (
+              <span className="offline-status" role="status">Mất kết nối</span>
+            ) : (
+              <MetadataPopover
+                label={metadata?.internalDataLabel ?? 'Dữ liệu pháp luật Việt Nam'}
+                isMock={metadata?.isMock ?? false}
+                documents={metadata?.internalDocuments}
+              />
+            )}
           </div>
         </header>
 
         {!activeSession || activeSession.messages.length === 0 ? (
           <>
             <section className="workspace home-workspace">
-              <h1 className="home-title">Tra cứu pháp luật cùng AgentLaw</h1>
-              <p className="home-subtitle">Trợ lý hỏi đáp pháp luật doanh nghiệp và thuế tiếng Việt có trích dẫn nguồn</p>
+              <h1 className="home-title">Bạn muốn hỏi gì về pháp luật?</h1>
+              <p className="home-subtitle">Câu trả lời rõ ràng, căn cứ minh bạch.</p>
               <div className="composer-wrap">
                 <Composer
                   value={input}
@@ -950,23 +906,23 @@ function App() {
                   onSend={() => void sendQuestion()}
                   onAbort={handleAbort}
                   loading={activeLoading}
+                  stopping={activeStopping}
                 />
               </div>
-              <div className="sample-heading">KỊCH BẢN TRA CỨU MẪU</div>
+              <div className="sample-heading">Gợi ý câu hỏi</div>
               <div className="sample-grid">
-                {sampleQuestions.map((item) => (
+                {sampleQuestions.slice(0, 3).map((item) => (
                   <button className="sample-card" type="button" key={item.label} onClick={() => void sendQuestion(item.question)}>
-                    <strong className={item.color}>{item.label}</strong>
-                    <span>{item.question}</span>
+                    <span>{item.question}</span><ArrowUpRight size={16} strokeWidth={1.5} aria-hidden="true" />
                   </button>
                 ))}
               </div>
             </section>
-            <footer className="footer">AgentLaw chỉ hỗ trợ tra cứu tham khảo, không thay thế tư vấn pháp lý chính thức. Vui lòng đối chiếu văn bản gốc trước khi áp dụng.</footer>
+            <footer className="footer">LexAsk hỗ trợ tra cứu, không thay thế tư vấn pháp lý chính thức.</footer>
           </>
         ) : (
           <>
-            <section className="workspace chat-workspace">
+            <section className="workspace chat-workspace" ref={chatScrollRef}>
               <div className="chat-content">
                 {activeSession.messages.map((message) => {
                   if (message.role === 'user') {
@@ -981,11 +937,9 @@ function App() {
 
                   return (
                     <div className="answer-wrap" key={message.id}>
-                      <div className="agent-avatar"><Shield size={16} /></div>
+                      <img className="agent-mark-image" src={theme === 'dark' ? brandMarkDark : brandMarkLight} alt="" />
                       <div className="answer-column">
-                        {message.trace && message.trace.length > 0 && (
-                          <MessageTraceBar trace={message.trace} />
-                        )}
+                        
 
                         {message.verificationBanner && (
                           <div className="verification-banner">
@@ -994,138 +948,43 @@ function App() {
                           </div>
                         )}
 
-                        <article className="answer-card answer-card--spaced">
-                          <ReactMarkdown>
-                            {preprocessMarkdown(
-                              stripCitationDump(
-                                message.content,
-                                primaryEvidences.length > 0 || contextEvidences.length > 0,
-                              ),
-                            )}
-                          </ReactMarkdown>
-                        </article>
+                        {visibleAnswerContent(message).trim() && !(message.clarification?.status === 'pending' && message.clarification.questions.some(q => q.question.trim() === message.content.trim())) && (
+                          <article className="answer-card answer-card--spaced">
+                            <ReactMarkdown>
+                              {preprocessMarkdown(visibleAnswerContent(message))}
+                            </ReactMarkdown>
+                          </article>
+                        )}
 
                         {message.clarification && message.clarification.status === 'pending' && (
                           <ClarificationWizard
                             key={`${message.id}::${message.clarification.questions.map((q) => q.id).join(',')}`}
                             message={message}
                             onConfirm={(msg, payload, summary) => void confirmClarification(msg, payload, summary)}
-                            onSkip={skipClarification}
                             disabled={activeLoading}
                           />
                         )}
 
-                        {/* Dedicated Web Extraction & Source Verification Card */}
-                        {message.webContext && message.webContext.length > 0 && (
-                          <div className="web-context-section">
-                            <div className="web-context-header">
-                              <Globe size={14} />
-                              <span>THÔNG TIN TRÍCH XUẤT TỪ NGUỒN WEB MỞ RỘNG</span>
-                            </div>
-                            <div className="web-context-warning">
-                              <AlertTriangle size={14} />
-                              <span>
-                                <strong>Lưu ý đối chiếu:</strong> Dữ liệu dưới đây được trích xuất tự động từ trang web bên ngoài. Vui lòng tìm hiểu thêm và đối chiếu trực tiếp văn bản gốc tại nguồn ghi rõ bên dưới trước khi áp dụng.
-                              </span>
-                            </div>
-                            <div className="web-context-list">
-                              {message.webContext
-                                .filter((item) => item.extractedPoints.length > 0 || item.title)
-                                .slice(0, 3)
-                                .map((item) => (
-                                <div className="web-context-card" key={item.id}>
-                                  <div className="web-context-card-top">
-                                    <span className="web-domain-badge">{item.sourceDomain}</span>
-                                    {item.authorityTier === 'official' && (
-                                      <span className="web-official-badge">Cổng chính thức</span>
-                                    )}
-                                    {item.date && <span className="web-date-badge">{item.date}</span>}
-                                  </div>
-                                  <strong className="web-context-title">{item.title}</strong>
-                                  {item.extractedPoints.length > 0 && (
-                                    <ul className="web-extracted-points">
-                                      {item.extractedPoints.map((pt, idx) => (
-                                        <li key={idx}>{pt}</li>
-                                      ))}
-                                    </ul>
-                                  )}
-                                  <div className="web-context-footer">
-                                    <span className="web-item-warning">{item.warning}</span>
-                                    {item.url && (
-                                      <a
-                                        className="web-source-link"
-                                        href={item.url}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                      >
-                                        Tra cứu tại {item.sourceDomain} <ExternalLink size={12} />
-                                      </a>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
+                        {message.clarification?.status === 'completed' && message.clarification.completedSummary && (
+                          <details className="clarification-card"><summary className="clarification-summary">Đã gửi thông tin làm rõ</summary><div className="wizard-question">{message.clarification.completedSummary}</div></details>
                         )}
 
-                        {(primaryEvidences.length > 0 || contextEvidences.length > 0) && (
-                          <div className="evidence-section">
-                            {primaryEvidences.length > 0 && (
-                              <>
-                                <div className="evidence-heading primary-heading">CĂN CỨ TRẢ LỜI CHÍNH (PRIMARY EVIDENCE)</div>
-                                <div className="evidence-pills">
-                                  {primaryEvidences.map((evidence) => {
-                                    const isSelected = selectedCitation?.id === evidence.id
-                                    return (
-                                      <button
-                                        className={`evidence-pill primary-pill ${isSelected ? 'pill-selected-primary' : ''}`}
-                                        type="button"
-                                        key={evidence.id}
-                                        onClick={() => openEvidence(evidence)}
-                                        title={evidence.citation}
-                                      >
-                                        <strong>{evidence.title}</strong>
-                                        <span>{evidence.citation}</span>
-                                      </button>
-                                    )
-                                  })}
-                                </div>
-                              </>
-                            )}
-                            {contextEvidences.length > 0 && (
-                              <>
-                                <div className="evidence-heading context-heading">BỐI CẢNH SỬA ĐỔI / HƯỚNG DẪN (LEGAL CONTEXT)</div>
-                                <div className="evidence-pills">
-                                  {contextEvidences.map((evidence) => {
-                                    const cleanTitle = cleanContextCitation(evidence.title)
-                                    const cleanCit = cleanContextCitation(evidence.citation)
-                                    const showCit = cleanCit && cleanCit !== cleanTitle && !cleanTitle.includes(cleanCit)
-                                    const isSelected = selectedCitation?.id === evidence.id
-                                    return (
-                                      <button
-                                        className={`evidence-pill context-pill ${isSelected ? 'pill-selected-context' : ''}`}
-                                        type="button"
-                                        key={evidence.id}
-                                        onClick={() => openEvidence(evidence)}
-                                        title={cleanCit || cleanTitle}
-                                      >
-                                        <strong>{cleanTitle}</strong>
-                                        {showCit && <span>{cleanCit}</span>}
-                                      </button>
-                                    )
-                                  })}
-                                </div>
-                              </>
-                            )}
-                          </div>
-                        )}
-
-                        {hasRealAnswer(message) && (
-                          <div className="answer-actions">
-                            <button className="action-button" type="button" onClick={() => void copyAnswer(message.id, message.content)}>
-                              {copiedId === message.id ? <span className="copy-feedback">✓ Đã sao chép</span> : <><Copy size={14} /> Sao chép</>}
+                        {(hasRealAnswer(message) || primaryEvidences.length > 0 || contextEvidences.length > 0 || !!message.webContext?.length) && (
+                          <div className="answer-meta">
+                            <div className="answer-actions">
+                            {!!visibleAnswerContent(message).trim() && <>
+                            <button className="action-button icon-action" type="button" onClick={() => void copyAnswer(message.id, visibleAnswerContent(message))} aria-label="Sao chép câu trả lời" title="Sao chép câu trả lời">
+                              {copiedId === message.id ? <span className="copy-feedback">✓</span> : <Copy size={16} aria-hidden="true" />}
                             </button>
-                            <button className="action-button" type="button" onClick={() => void exportAnswer(message)}>Xuất văn bản (.docx)</button>
+                            <button className="action-button icon-action" type="button" onClick={() => void exportAnswer({ ...message, content: visibleAnswerContent(message) })} aria-label="Xuất văn bản Word" title="Xuất văn bản Word">
+                              <Download size={16} aria-hidden="true" />
+                            </button>
+                            </>}
+                            </div>
+                            <div className="evidence-count">
+                              {!!message.evidences?.length && <button type="button" className="source-count" onClick={() => openEvidence(message, message.evidences![0])}>{message.evidences.length} căn cứ</button>}
+                              {!!message.webContext?.length && <button type="button" className="source-count" onClick={() => { setDrawerMessage(message); setDrawerKind('web'); setSelectedCitation(null) }}><SourceCluster items={message.webContext}/>{message.webContext.length} nguồn Web</button>}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1133,12 +992,12 @@ function App() {
                   )
                 })}
 
-                {activeLoading && (
-                  <div className="loading-answer">
-                    <span className="loading-spinner" />
-                    <span>AgentLaw đang phân tích và tra cứu văn bản...</span>
+                {(activeLoading || activeStopped) && <div className="answer-wrap status-answer" role="status">
+                  <img className="agent-mark-image" src={theme === 'dark' ? brandMarkDark : brandMarkLight} alt="" />
+                  <div className="answer-column">
+                  {activeLoading ? <div className="loading-answer"><span>{activeStopping ? 'Đang dừng…' : 'Đang xử lý yêu cầu…'}</span></div> : <div className="stopped-answer"><p>Đã dừng tạo câu trả lời.</p><button type="button" onClick={retryInterrupted}>Thử lại</button></div>}
                   </div>
-                )}
+                </div>}
               </div>
             </section>
             <div className="chat-composer-row">
@@ -1149,24 +1008,27 @@ function App() {
                 onSend={() => void sendQuestion()}
                 onAbort={handleAbort}
                 loading={activeLoading}
+                stopping={activeStopping}
               />
+              <footer className="footer">LexAsk hỗ trợ tra cứu, không thay thế tư vấn pháp lý chính thức.</footer>
             </div>
           </>
         )}
       </main>
 
-      {selectedCitation && (
-        <aside className="citation-drawer" role="dialog" aria-label="Chi tiết căn cứ pháp lý">
-          <div className="drawer-header">
-            <h2>Chi tiết căn cứ pháp lý</h2>
-            <button type="button" onClick={() => setSelectedCitation(null)} aria-label="Đóng ngăn kéo">×</button>
-          </div>
-          <CitationDrawerContent
-            citation={selectedCitation}
-            isContextType={selectedCitationIsContext}
-            copiedCitation={copiedCitation}
-            onCopy={(text) => void copyCitationText(text)}
-          />
+      {drawerKind && drawerMessage && (
+        <aside className={`citation-drawer ${drawerKind === 'web' ? 'web-drawer' : 'legal-drawer'}`} aria-label={drawerKind === 'legal' ? 'Căn cứ pháp lý' : 'Nguồn tham khảo Web'}>
+          <div className="drawer-header"><h2>{drawerKind === 'legal' ? 'Căn cứ pháp lý' : 'Nguồn tham khảo Web'}</h2><button type="button" onClick={closeDrawer} aria-label="Đóng ngăn kéo"><X size={18}/></button></div>
+          {drawerKind === 'legal' && selectedCitation ? <div className={`legal-split ${originalCollapsed ? 'original-collapsed' : ''}`}>
+            <div className="related-excerpts"><div className="drawer-label">ĐOẠN TRÍCH LIÊN QUAN</div>
+              {(['primary', 'context'] as const).map((kind) => {
+                const items = (drawerMessage.evidences ?? []).filter(e => e.type === kind)
+                if (!items.length) return null
+                return <section key={kind}><h3>{kind === 'primary' ? 'Căn cứ chính' : 'Căn cứ liên quan'}</h3>{items.map(e => <button key={e.id} type="button" className={`excerpt-choice ${selectedCitation.id === e.id || selectedCitation.evidence_id === e.id ? 'selected' : ''}`} onClick={() => { setOriginalCollapsed(false); openEvidence(drawerMessage, e); originalRef.current?.scrollTo({ top: 0 }) }}><strong>{e.title}</strong><span>{e.excerpt || e.citation}</span></button>)}</section>
+              })}
+            </div>
+            <div className="original-pane" ref={originalRef}><button className="original-toggle" type="button" aria-expanded={!originalCollapsed} onClick={() => setOriginalCollapsed(v => !v)}>TRÍCH ĐOẠN VĂN BẢN {originalCollapsed ? '▴' : '▾'}</button>{!originalCollapsed && <><CitationDrawerContent citation={selectedCitation} isContextType={selectedCitationIsContext} copiedCitation={copiedCitation} onCopy={(text) => void copyCitationText(text)}/><p className="original-note">Hệ thống hiện chỉ cung cấp đoạn trích và thông tin nguồn, chưa có toàn văn để đối chiếu trong ngăn này.</p></>}</div>
+          </div> : <WebDrawer items={drawerMessage.webContext ?? []}/>}
         </aside>
       )}
     </div>

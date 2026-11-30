@@ -71,6 +71,8 @@ class KgDocument:
     # {"17": "...", "5.25": "...", "Phụ lục IV": "..."}
     applicable_from: str = ""
     ghi_chu: str = ""
+    document_title: str = ""
+    document_type: str = ""
 
 
 @dataclass
@@ -298,6 +300,8 @@ def load_tree(
 
             doc = docs.setdefault(so_hieu, KgDocument(so_hieu=so_hieu))
             doc.nhom_pl.add(dataset)
+            doc.document_title = doc.document_title or str(r.get("document_title") or "").strip()
+            doc.document_type = doc.document_type or str(r.get("document_type") or "").strip()
             doc.ten_file = doc.ten_file or str(
                 r.get("source_filename") or "")
             nodes = by_so_hieu.setdefault(so_hieu, [])
