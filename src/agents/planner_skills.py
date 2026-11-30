@@ -1,3 +1,210 @@
+from __future__ import annotations
+"""Technical adapter for the Unified Planner contract."""
+
+import json
+import re
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+SCOPE_STATES = {"IN_DOMAIN", "OUT_OF_DOMAIN", "AMBIGUOUS", "UNKNOWN", "NOT_APPLICABLE"}
+INTERACTION_TYPES = {"GREETING", "THANKS", "GOODBYE", "NORMAL_QUERY", "CLARIFICATION_RESPONSE", "CONTEXTUAL_FOLLOW_UP"}
+QUERY_STATUS_STATES = {"READY", "NEEDS_CLARIFICATION", "UNCERTAIN"}
+LEGAL_GROUPS = {"doanh_nghiep", "thue_gtgt", "thue_tndn", "quan_ly_thue"}
+
+# Backward-compatible alias for callers that still import the old name.
+CLARITY_STATES = QUERY_STATUS_STATES
+
+ANCHOR_SHAPE = {
+    "documents": [],
+    "provisions": [],
+    "dates": [],
+}
+
+RE_DOC_NUMBER = re.compile(r"\b(?<!/)(\d{1,3}/\d{4}/(?:QH\d{1,2}|NĐ-?CP))\b", re.I)
+RE_DOC_SHORT = re.compile(r"\b(?<!/)(\d{1,3}/\d{4})\b")
+RE_ARTICLE = re.compile(r"\bđiều\s*(\d+[a-z]?)\b", re.I)
+RE_CLAUSE = re.compile(r"\bkhoản\s*(\d+[a-z]?)\b", re.I)
+RE_POINT = re.compile(r"\bđiểm\s*([a-zđ])\b", re.I)
+RE_DATE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+
+
+def load_planner_prompt() -> str:
+    return (Path(__file__).with_name("planner_prompt.md")).read_text(encoding="utf-8")
+
+
+def build_planner_prompt(conversation_state: dict[str, Any] | None, current_query: str, user_answer: str = "") -> str:
+    state = conversation_state if isinstance(conversation_state, dict) else {}
+    return "\n".join([load_planner_prompt(), "", "=== CONVERSATION STATE ===", json.dumps(state, ensure_ascii=False, separators=(",", ":")), "=== CURRENT QUERY ===", current_query.strip(), "=== USER ANSWER ===", (user_answer or "").strip(), "=== JSON OUTPUT ==="])
+
+
+def parse_planner_output(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    text = str(raw or "").strip()
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        raise ValueError("Planner output không chứa JSON")
+    value = json.loads(match.group(0))
+    if not isinstance(value, dict):
+        raise ValueError("Planner output phải là object")
+    return value
+
+
+def _empty_anchors() -> dict[str, list[Any]]:
+    return {"documents": [], "provisions": [], "dates": []}
+
+
+def _normalize_anchors(value: Any) -> dict[str, list[Any]]:
+    out = _empty_anchors()
+    if isinstance(value, dict):
+        documents = value.get("documents", value.get("document", []))
+        provisions = value.get("provisions", [])
+        if not provisions and any(k in value for k in ("articles", "clauses", "points")):
+            articles = value.get("articles", [])
+            clauses = value.get("clauses", [])
+            points = value.get("points", [])
+            provisions = [{"article": articles[i] if i < len(articles) else None,
+                            "clause": clauses[i] if i < len(clauses) else None,
+                            "point": points[i] if i < len(points) else None}
+                           for i in range(max(len(articles), len(clauses), len(points)))]
+        if isinstance(documents, (str, dict)):
+            documents = [documents]
+        if isinstance(provisions, dict):
+            provisions = [provisions]
+        out["documents"] = [{"number": d.get("number") if isinstance(d, dict) else None,
+                             "name": d.get("name") if isinstance(d, dict) else str(d)} for d in documents if isinstance(d, (str, dict))]
+        out["provisions"] = [p if isinstance(p, dict) else {"article": str(p), "clause": None, "point": None} for p in provisions]
+        out["dates"] = list(value.get("dates", [])) if isinstance(value.get("dates", []), list) else []
+    elif isinstance(value, list):
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            kind = str(item.get("type", "")).lower()
+            if kind in {"legal_document", "document"} or "document" in item or "document_title" in item:
+                out["documents"].append({"number": item.get("number"), "name": item.get("name") or item.get("document_title") or item.get("document")})
+            elif kind in {"provision", "article"} or "article" in item:
+                out["provisions"].append({"article": item.get("article"), "clause": item.get("clause"), "point": item.get("point")})
+    return out
+
+
+def normalize_planner_output(data: dict[str, Any]) -> dict[str, Any]:
+    """Normalize known Luna field names without inventing execution facts."""
+    raw = dict(data) if isinstance(data, dict) else {}
+    out = dict(raw)
+    warnings: list[str] = []
+    out["query_status"] = raw.get("query_status", raw.get("clarification_status"))
+    if out["query_status"] is None and raw.get("scope") == "NOT_APPLICABLE":
+        out["query_status"] = "READY"
+    if out["query_status"] is None:
+        out["query_status"] = "UNCERTAIN"
+    out["needs_clarification"] = bool(raw.get("needs_clarification", raw.get("clarification_required", False)))
+    out.setdefault("clarification_question", "")
+    if out.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"}:
+        out["scope"] = "NOT_APPLICABLE"
+        out["query_status"] = "READY"
+        out["needs_clarification"] = False
+        out["clarification_question"] = ""
+        out["intents"] = []
+    intents = [] if raw.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"} else (raw.get("intents") if isinstance(raw.get("intents"), list) else [])
+    root_anchors = raw.get("anchor_candidates")
+    normalized = []
+    for index, item in enumerate(intents, 1):
+        if not isinstance(item, dict):
+            normalized.append(item)
+            continue
+        intent = dict(item)
+        intent["intent_id"] = str(intent.get("intent_id") or f"intent_{index}")
+        intent["original_query"] = str(intent.get("original_query") or intent.get("original_sub_query") or intent.get("sub_query") or "")
+        intent["resolved_query"] = str(intent.get("resolved_query") or intent["original_query"])
+        intent["domain"] = intent.get("domain")
+        intent["scope"] = intent.get("scope")
+        intent["query_status"] = intent.get("query_status", intent.get("clarification_status"))
+        if intent["query_status"] is None:
+            intent["query_status"] = "NEEDS_CLARIFICATION" if intent.get("needs_clarification") else "UNCERTAIN"
+        intent["needs_clarification"] = bool(intent.get("needs_clarification", intent.get("clarification_required", False)))
+        intent["clarification_question"] = str(intent.get("clarification_question") or intent.get("clarification") or "")
+        anchor_value = intent.get("anchor_candidates")
+        if len(intents) == 1 and (anchor_value is None or not any(anchor_value.values()) if isinstance(anchor_value, dict) else anchor_value is None):
+            anchor_value = root_anchors
+        intent["anchor_candidates"] = _normalize_anchors(anchor_value)
+        normalized.append(intent)
+    out["intents"] = normalized
+    out["normalization_warnings"] = warnings
+    return out
+
+
+def validate_planner_output(data: dict[str, Any]) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    if data.get("interaction_type") not in INTERACTION_TYPES:
+        errors.append("interaction_type không hợp lệ")
+    if data.get("scope") not in SCOPE_STATES:
+        errors.append("scope không hợp lệ")
+    if data.get("query_status") not in QUERY_STATUS_STATES:
+        errors.append("query_status không hợp lệ")
+    if not isinstance(data.get("intents"), list):
+        errors.append("intents phải là list")
+    if data.get("query_status") == "READY" and data.get("needs_clarification") is True:
+        errors.append("READY không được needs_clarification=true")
+    if data.get("query_status") == "NEEDS_CLARIFICATION" and data.get("needs_clarification") is not True:
+        errors.append("NEEDS_CLARIFICATION phải needs_clarification=true")
+    if data.get("needs_clarification") and not str(data.get("clarification_question") or "").strip():
+        errors.append("needs_clarification cần clarification_question")
+    for index, intent in enumerate(data.get("intents", [])):
+        if not isinstance(intent, dict):
+            errors.append(f"intent[{index}] phải là object")
+            continue
+        if not intent.get("intent_id"):
+            errors.append(f"intent[{index}] thiếu intent_id")
+        if intent.get("scope") not in SCOPE_STATES:
+            errors.append(f"intent[{index}] scope không hợp lệ")
+        if intent.get("query_status") not in QUERY_STATUS_STATES:
+            errors.append(f"intent[{index}] query_status không hợp lệ")
+        if not isinstance(intent.get("anchor_candidates"), dict):
+            errors.append(f"intent[{index}] anchor_candidates phải là object")
+    if data.get("interaction_type") in {"GREETING", "THANKS", "GOODBYE"} and (data.get("scope") != "NOT_APPLICABLE" or data.get("intents")):
+        errors.append("interaction non-legal phải NOT_APPLICABLE và không có intents")
+    return not errors, errors
+
+
+# Legacy callers can opt into the new normalization explicitly.
+normalize_luna_output = normalize_planner_output
+
+
+
+
+def extract_anchors(query: str) -> dict[str, list[str]]:
+    q = query or ""
+    return {
+        "document_numbers": list(dict.fromkeys([m.group(1).upper() for m in RE_DOC_NUMBER.finditer(q)] + [m.group(1) for m in RE_DOC_SHORT.finditer(q)])),
+        "document_names": [],
+        "articles": list(dict.fromkeys(m.group(1) for m in RE_ARTICLE.finditer(q))),
+        "clauses": list(dict.fromkeys(m.group(1) for m in RE_CLAUSE.finditer(q))),
+        "points": list(dict.fromkeys(m.group(1).lower() for m in RE_POINT.finditer(q))),
+        "dates": [f"{int(d)}/{int(m)}/{y}" for d, m, y in RE_DATE.findall(q)],
+    }
+
+
+def parse_temporal_constraint(query: str) -> dict[str, Any] | None:
+    q = query or ""
+    for operator, prefix, inclusive, offset in (("BEFORE", r"trước\s+(?:ngày\s+)?", False, -1), ("AFTER", r"sau\s+(?:ngày\s+)?", False, 1), ("FROM", r"(?:từ|kể từ)\s+(?:ngày\s+)?", True, 0), ("AT", r"(?:tại|vào)\s+(?:ngày\s+)?", True, 0)):
+        match = re.search(prefix + r"(\d{1,2})/(\d{1,2})/(\d{4})", q, re.I)
+        if match:
+            try:
+                target = date(*map(int, (match.group(3), match.group(2), match.group(1)))) + timedelta(days=offset)
+            except ValueError:
+                return None
+            return {"operator": operator, "raw_date": match.group(0), "normalized_target_date": target.isoformat(), "inclusive": inclusive}
+    if re.search(r"(?i)hiện nay|hiện tại|đang áp dụng|hiện hành", q):
+        return {"operator": "CURRENT", "raw_date": None, "normalized_target_date": None, "inclusive": True}
+    return None
+
+
+def vb_key(so_hieu: str) -> str:
+    return str(so_hieu).replace("/", "_").replace("NĐ-CP", "NĐ_CP")
+
+
+# Migrated structured understanding utilities (legacy module consolidation).
 """Query Understanding — phân loại ý định + nhóm pháp lý của câu hỏi.
 
 P3 (04/11). **Rule-based (keyword), KHÔNG dùng LLM** — tức thời, miễn phí,
@@ -21,7 +228,6 @@ Anchor: các định danh bắt được trong câu hỏi (số hiệu vb, đi�
 điểm) — dùng để tra KG tất định, không cần vector.
 """
 
-from __future__ import annotations
 
 import csv
 import re
@@ -100,7 +306,7 @@ class Anchors:
         )
 
 
-def extract_anchors(query: str) -> Anchors:
+def extract_structured_anchors(query: str) -> Anchors:
     """Bắt định danh (số hiệu vb / điều / khoản / điểm / ngày) trong câu hỏi."""
     q = query or ""
     a = Anchors()
@@ -116,12 +322,12 @@ def extract_anchors(query: str) -> Anchors:
     return a
 
 
-def parse_temporal_constraint(query: str) -> dict[str, object] | None:
+def parse_structured_temporal_constraint(query: str) -> dict[str, object] | None:
     """Parse explicit legal-time language into an inclusive ISO target date."""
     q = query or ""
     has_legal_scope = bool(
-        extract_anchors(q).has_doc
-        or extract_anchors(q).has_provision
+        extract_structured_anchors(q).has_doc
+        or extract_structured_anchors(q).has_provision
         or re.search(
             r"(?i)quy định|văn bản|pháp luật|luật|nghị định|điều khoản|"
             r"hiệu lực|áp dụng|sửa đổi|bổ sung|bãi bỏ|thay thế|đăng ký doanh nghiệp|thuế",
@@ -519,10 +725,10 @@ def detect_intent(query: str, anchors: Anchors | None = None) -> str:
     > `tra_cuu`. Vì hỏi "còn hiệu lực không" cũng có thể chứa "điều 5",
     nhưng ý định thật là hỏi hiệu lực.
     """
-    a = anchors if anchors is not None else extract_anchors(query)
+    a = anchors if anchors is not None else extract_structured_anchors(query)
     q = (query or "").lower()
 
-    if parse_temporal_constraint(query):
+    if parse_structured_temporal_constraint(query):
         return "time_travel"
 
     for intent in INTENT_PRIORITY:
@@ -598,7 +804,7 @@ class QueryUnderstanding:
 
 def understand(query: str) -> QueryUnderstanding:
     """Phân tích 1 câu hỏi: nhóm pháp lý + ý định + anchor."""
-    anchors = extract_anchors(query)
+    anchors = extract_structured_anchors(query)
     # Số hiệu vb dạng rút gọn ("NĐ 168/2025") -> chuẩn hoá bằng registry.
     full_docs = resolve_doc_numbers(query)
     anchors.doc_numbers = (
@@ -615,19 +821,22 @@ def understand(query: str) -> QueryUnderstanding:
 
 
 __all__ = [
-    "Anchors",
-    "INTENT_CHINH_XAC",
-    "INTENT_HIEU_LUC",
-    "INTENT_SO_SANH",
-    "INTENT_TIME_TRAVEL",
-    "INTENT_TRA_CUU",
-    "LEGAL_GROUP_KEYWORDS",
-    "QueryUnderstanding",
-    "detect_intent",
-    "detect_legal_group",
+    "SCOPE_STATES",
+    "INTERACTION_TYPES",
+    "CLARITY_STATES",
+    "LEGAL_GROUPS",
+    "load_planner_prompt",
+    "build_planner_prompt",
+    "parse_planner_output",
+    "validate_planner_output",
     "extract_anchors",
+    "parse_temporal_constraint",
+    "vb_key",
+    "Anchors",
+    "extract_structured_anchors",
+    "parse_structured_temporal_constraint",
     "resolve_doc_candidates_from_registry",
-    "resolve_doc_numbers",
     "resolve_explicit_doc_numbers",
-    "understand",
+    "resolve_doc_numbers",
+    "_registry_dataset",
 ]

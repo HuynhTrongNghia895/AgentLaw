@@ -23,15 +23,15 @@ from pathlib import Path
 import re
 from typing import Any
 
-from retrieval.QueryRouter import (
+from .planner_skills import (
     ROUTE_FAST_TRACK,
     ROUTE_VECTOR,
     QueryRouter,
     RouteDecision,
     anchor_node_ids,
 )
-from retrieval.QueryUnderstanding import (
-    QueryUnderstanding, understand, parse_temporal_constraint,
+from .planner_skills import (
+    QueryUnderstanding, understand, parse_structured_temporal_constraint as parse_temporal_constraint,
 )
 from retrieval.vector_store import VectorStore
 from graph.kg.materialize import format_evidence_block
@@ -49,7 +49,6 @@ from .QueryDecomposer import (
     VERDICT_FAILED,
     VERDICT_INSUFFICIENT,
     VERDICT_OOD,
-    default_sub_query_rewriter,
     format_intent_clarifications,
     is_multi_intent,
     parse_intent_clarification_answers,
@@ -138,7 +137,6 @@ class LegalRetrievalAgent:
         store: VectorStore | None = None,
         kg: KgAccess | None = None,
         llm: BaseLLM | None = None,
-        router: QueryRouter | None = None,
         graphiti: Any = None,
         rerank_fn: Any = None,
         top_k: int = DEFAULT_TOP_K,
@@ -153,37 +151,20 @@ class LegalRetrievalAgent:
             self.llm = TracedLLM(llm or get_llm(), tracer)
         else:
             self.llm = llm or get_llm()
-        self.router = router or QueryRouter(
-            store=self.store,
-            graph_lookup=self.kg.lookup,
-        )
+        self.router = QueryRouter(store=self.store, graph_lookup=self.kg.lookup)
         self.graphiti = graphiti
         self._graphiti_cache: Any = None
         self.rerank_fn = rerank_fn
         self.top_k = top_k
         self.rerank_top_n = rerank_top_n
         self._rerank_fn_cache: Any = _UNSET
-        self.decomposer = decomposer or QueryDecomposer(
-            llm=self.llm,
-            sub_query_rewriter=default_sub_query_rewriter(self.llm),
-        )
+        self.decomposer = decomposer or QueryDecomposer(llm=self.llm)
         self.last_gap_meta: dict[str, Any] = {"filled": 0, "rounds": 0}
         self._graph_relation_keys: set[tuple[str, str, str | None]] = set()
         self._graph_relations_cache: dict[tuple[str, str, str | None], list[dict[str, Any]]] = {}
         self._enrich_window = 5
         self._route_classify_budget = 1
         self._route_budget_used = 0
-
-    def plan_question(self, question: str) -> dict[str, Any] | None:
-        """Expose planning to Orchestrator so refinement happens after planning."""
-        planner = getattr(self.decomposer, "plan", None)
-        if not callable(planner):
-            return None
-        try:
-            result = planner((question or "").strip())
-        except Exception:
-            return {"planned": True, "status": "planner_error", "intents": []}
-        return result if isinstance(result, dict) else None
 
     # -- PC-1: pin verified (chống bịa nút vb chết, degrade an toàn) -----
 
@@ -465,11 +446,11 @@ class LegalRetrievalAgent:
         if isinstance(cache, dict) and key in cache:
             return cache[key]
         try:
-            from retrieval.AnchorVerifier import classify_query
+            from .planner_skills import classify_query
 
             res = classify_query(
                 sub_query, understand(sub_query),
-                llm=self._route_classify_llm(),
+                llm=None,
                 source=self.anchor_verify_source(),
             )
             out = (res.route, res.pin_node_ids())
@@ -1459,7 +1440,7 @@ class LegalRetrievalAgent:
             } for index, item in enumerate(planned_intents) if item.get("needs_clarification")]
             return planned_answer
 
-        from retrieval.AnchorVerifier import (
+        from .planner_skills import (
             ROUTE_ANCHOR_UNRESOLVED,
             classify_query,
         )
@@ -1468,7 +1449,7 @@ class LegalRetrievalAgent:
         try:
             five_route_res = classify_query(
                 question, u,
-                llm=self._route_classify_llm(),
+                llm=None,
                 source=self.anchor_verify_source(),
             )
         except Exception:
@@ -1547,7 +1528,7 @@ class LegalRetrievalAgent:
                 metadata={"anchor_unresolved": True, "five_route": "anchor_unresolved"},
             )
 
-        from retrieval.AnchorVerifier import ROUTE_EXACT
+        from .planner_skills import ROUTE_EXACT
         if (
             five_route_res is not None
             and five_route_res.route == ROUTE_EXACT
@@ -1622,9 +1603,16 @@ class LegalRetrievalAgent:
             )
 
         with RuntimeStage("legal_gap_fill", input_count=len(evidences)) as _gap_stage:
-            evidences, gap_meta = self.decomposer.fill(
-                question, evidences, self._evidence_for_subquestion
-            )
+            fill_fn = getattr(self, "fill_evidence", None)
+            if callable(fill_fn):
+                evidences, gap_meta = fill_fn(
+                    question, evidences, self._evidence_for_subquestion
+                )
+            else:
+                # Transition fallback; ownership is now Retrieval/Evidence Coverage.
+                evidences, gap_meta = self.decomposer.fill(
+                    question, evidences, self._evidence_for_subquestion
+                )
         self.last_gap_meta = gap_meta
         if tracer is not None:
             cov_state, cov_reason = coverage_state(gap_meta)
@@ -1664,6 +1652,13 @@ class LegalRetrievalAgent:
             answer.metadata["decomposition_clarify"] = str(gap_meta["clarify"])
         return answer
 
+    def fill_evidence(self, question: str, evidence: list[Any], runner: Any, evidence_cap: int = 30) -> tuple[list[Any], dict[str, Any]]:
+        """Retrieval-owned gap-fill boundary; delegates legacy algorithm during migration."""
+        filler = getattr(self.decomposer, "fill", None)
+        if not callable(filler):
+            return evidence, {"filled": 0, "rounds": 0, "stop_reason": "coverage_unavailable"}
+        return filler(question, evidence, runner, evidence_cap=evidence_cap)
+
     def _needs_relation(
         self, evidences: list[Any], u: QueryUnderstanding
     ) -> bool:
@@ -1698,9 +1693,25 @@ class LegalRetrievalAgent:
         graphiti_facts: list[dict[str, Any]],
         anchor_node_ids: list[str] | None = None,
     ) -> tuple[list[Any], list[dict[str, Any]], float]:
-        """X2: rerank CHUNG trên pool đã gộp (nội bộ + graphiti)."""
-        if not evidences and not graphiti_facts:
-            return evidences, graphiti_facts, 0.0
+        """Rerank Primary Evidence only; Related stays separate."""
+        # Graphiti/related context must never compete with primary evidence.
+        # Keep the return shape for existing callers, but preserve facts unchanged.
+        if graphiti_facts:
+            ranked_primary, _, score = self._final_rerank_primary(
+                question, evidences, anchor_node_ids=anchor_node_ids
+            )
+            return ranked_primary, graphiti_facts, score
+        return self._final_rerank_primary(question, evidences, anchor_node_ids=anchor_node_ids)
+
+    def _final_rerank_primary(
+        self,
+        question: str,
+        evidences: list[Any],
+        anchor_node_ids: list[str] | None = None,
+    ) -> tuple[list[Any], list[dict[str, Any]], float]:
+        """Rerank only the internal Primary Evidence pool."""
+        if not evidences:
+            return evidences, [], 0.0
 
         rerank_fn = self.rerank_fn or self._default_rerank_fn()
         anchor_ids = set(anchor_node_ids or [])
@@ -1721,20 +1732,13 @@ class LegalRetrievalAgent:
                 "_origin": "internal",
                 "_ev": ev,
             })
-        for gf in graphiti_facts:
-            pool.append({
-                "text": gf.get("text") or gf.get("fact") or "",
-                "_origin": "graphiti",
-                "_gf": gf,
-            })
-
         try:
             ranked = rerank_fn(question, pool)
         except Exception:
             return evidences, graphiti_facts, 0.0
 
         if not ranked:
-            return evidences, graphiti_facts, 0.0
+            return evidences, [], 0.0
 
         best_score = max(float(r.get("score") or 0.0) for r in ranked)
         ranked = ranked[: self.top_k]
@@ -1770,12 +1774,7 @@ class LegalRetrievalAgent:
                     continue
                 seen_ids.add(nid)
                 out_internal.append(ev)
-            elif origin == "graphiti":
-                gf = item.get("_gf")
-                if gf is not None:
-                    out_graphiti.append(gf)
-
-        return pinned + out_internal, out_graphiti, best_score
+        return pinned + out_internal, [], best_score
 
     def _polish_unified_message(
         self,
@@ -1895,12 +1894,9 @@ class LegalRetrievalAgent:
             question, evidences, [], anchor_node_ids=self._pin_ids(u)
         )
         has_anchor = bool(self._pin_ids(u))
-        preflight_ood = (
-            not has_anchor
-            and preflight_score > 0.0
-            and preflight_score < OOD_REJECT_THRESHOLD
-        )
-        if not preflight_ood and self._needs_relation(preflight_evidences, u):
+        # Scope/OOD is decided by Planner + Safety Gate, never by reranker score.
+        preflight_ood = False
+        if self._needs_relation(preflight_evidences, u) and preflight_evidences:
             graphiti_text, graphiti_facts = self.graphiti_block(question)
         else:
             graphiti_text, graphiti_facts = "", []
@@ -1924,25 +1920,6 @@ class LegalRetrievalAgent:
                     "n_graphiti": len(graphiti_facts),
                     "best_score": round(rerank_score, 4),
                 },
-            )
-
-        if (
-            not list(pins_single)
-            and rerank_score > 0.0
-            and rerank_score < OOD_REJECT_THRESHOLD
-        ):
-            if tracer is not None:
-                tracer.emit(
-                    "ood_gate", FAILED,
-                    reason=(
-                        "chặn OOD: rerank top-1 "
-                        f"{round(rerank_score, 4)} < {OOD_REJECT_THRESHOLD}, "
-                        "không có anchor -> không bịa, trả 'chưa có trong DB'"
-                    ),
-                    data={"best_score": round(rerank_score, 4)},
-                )
-            return self._ood_answer(
-                u, decision, rerank_score, original_question=question
             )
 
         status_block = self._status_block(
@@ -2531,7 +2508,7 @@ class LegalRetrievalAgent:
         per_intent: list[dict[str, Any]],
     ) -> LegalAnswer:
         """F5b: mỗi ý con rerank RIÊNG bằng câu con của nó, tổng hợp thống nhất."""
-        from retrieval.AnchorVerifier import ROUTE_ANCHOR_UNRESOLVED
+        from .planner_skills import ROUTE_ANCHOR_UNRESOLVED
 
         per_intent_result: list[tuple[str, list[Any], float, bool, bool]] = []
         merged: list[Any] = []

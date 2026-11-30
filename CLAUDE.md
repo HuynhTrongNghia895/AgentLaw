@@ -1,54 +1,101 @@
 # CLAUDE.md — AgentLaw
 
-Trợ lý pháp lý doanh nghiệp & thuế Việt Nam (legal QA). Chuỗi: `api_server.py` (`POST /api/chat`) → `Orchestrator.run` → `LegalRetrieval.answer` (QueryUnderstanding → Router: Exact/KG | FAISS/BM25 → Graphiti/KG → QueryDecomposer → rerank → synthesis) → optional `WebSearchAgent` + `ConflictResolver` → response `{answer, evidences, citations, clarification, trace}`.
+Trợ lý pháp lý doanh nghiệp & thuế Việt Nam (legal QA). Mục tiêu là trả lời có căn cứ, fail-closed khi thiếu bằng chứng.
 
-## 1. Project Overview & Documentation Map
+## 1. Project overview và tài liệu
 
-- Phạm vi: tra cứu văn bản doanh nghiệp & thuế; không trả lời khi thiếu căn cứ (fail-closed).
-- Công nghệ: FastAPI + LangGraph-like orchestration, BGE-M3/FAISS, BGE-Reranker-M3, Neo4j + Graphiti (bi-temporal), LLM Luna (OpenAI-compatible); frontend React + IndexedDB.
-- Tài liệu: `IMPLEMENTATION_PLAN.md` (hiện trạng audit + P0/P1/P2 — đọc trước khi sửa pipeline) · `src/agents/prompts.py` (prompt & builders) · `.env` (keys — không bao giờ in nội dung).
-- Lệnh: `.venv\Scripts\python.exe -m pytest` · `... scripts\ask.py "..."` · `... -m uvicorn api_server:app --host 127.0.0.1 --port 8000` · frontend: `npm.cmd run dev` (port 5173). Ingestion/build index/build KG/acceptance runner: chỉ chạy khi được yêu cầu.
+- Phạm vi: tra cứu pháp luật doanh nghiệp và thuế Việt Nam.
+- Công nghệ chính: FastAPI, LangGraph-like orchestration, BGE-M3/FAISS, BGE Reranker, Neo4j/Graphiti, LLM Luna, React/IndexedDB.
+- Tài liệu cần đọc theo task:
+  - `PLAN.md`: kế hoạch triển khai và các boundary kiến trúc hiện tại.
+  - `IMPLEMENTATION_PLAN.md`: audit/roadmap cũ; đối chiếu khi task liên quan.
+  - `src/agents/planner_prompt.md`: Unified Planner system prompt.
+  - `src/agents/planner_skills.py`: parser, validator và pure utilities của Planner.
+- Không in hoặc commit secrets trong `.env`, credentials hay settings local.
 
-## 2. Architecture Overview & Repository Structure
+## 2. Luồng kiến trúc hiện tại
 
-Kiến trúc mục tiêu (5 tầng, chi tiết trong tài liệu kiến trúc do user cung cấp): **Query Understanding → Retrieval Router → Evidence Processing → Legal Verification → Answer Synthesis**. Các nguyên tắc bất biến:
+Luồng tổng quát:
 
-- Fast-track KHÔNG dựa cosine; Anchor hợp lệ = validate theo Registry/Neo4j, cosine chỉ dùng semantic path.
-- Multi-intent: decompose → mỗi sub-question retrieval độc lập → coverage/gap-fill riêng từng ý.
-- Evidence fusion: phân biệt Primary vs Legal Context; Reranker không được loại bằng chứng sửa đổi/bãi bỏ; giữ provenance (node_id, document_id, nguồn: vector/exact/graph).
-- Legal Version: 2 cấp Document & Provision; phân biệt `Issue Date`/`Effective Date`; fail-closed khi KG thiếu dữ liệu.
-- Web: chỉ kích hoạt có điều kiện (hiệu lực hiện tại, văn bản mới, xung đột, thiếu quan hệ KG); domain restriction, nguồn untrusted.
-- Conflict: không chọn theo ngày ban hành mới nhất; kiểm tra cùng văn bản/cùng điều khoản + quan hệ AMENDS/REPLACES/REPEALS + hiệu lực tại thời điểm hỏi.
-- Chốt lại: ưu tiên **đúng & kiểm soát bằng chứng trước, tối ưu latency sau**; không thêm Agent mới nếu node/subgraph hiện có đã đủ.
+```text
+User input
+  → QueryDecomposer.plan()
+  → Unified Planner output
+  → Scope Safety Gate
+  → Orchestrator.run(planner_output, safety_result)
+      → merge execution eligibility
+      → verify anchor với Registry/KG
+      → chọn lane
+  → Fast-track hoặc Retrieval
+  → Evidence / synthesis / response ở các bước hậu lane
+```
 
-Thư mục chính: `api_server.py` (FastAPI bridge) · `src/agents/` (Orchestrator, LegalRetrieval, QueryDecomposer, WebSearchAgent, ConflictResolver, GraphitiBridge, KgAccess, llm.py, tracing.py) · `src/retrieval/` (QueryUnderstanding, QueryRouter, QueryRefiner, AnchorVerifier, Reranker, embedder, vector_store) · `src/graph/` (Neo4jBuilder/Client, kg/) · `data/metadata/DocumentRegistry.csv` + `DocumentRelations.csv` (source of truth) · `frontend/src/` (App.tsx, services/chatService.ts, db/conversations.ts, types/chat.ts) · `scripts/`, `evaluation/`, `tests/`.
+### Ownership
 
-## 3. Engineering Rules & Coding Conventions
+- `src/agents/QueryDecomposer.py`: Unified Planner; nhận user query và conversation state, gọi Luna một lần, xử lý interaction/context/intent/scope/clarification/rewrite và trích xuất `anchor_candidates`.
+- `src/agents/planner_skills.py`: load/build prompt, parse/validate Planner contract và pure anchor/date utilities. Không chọn lane, không verify KG, không gọi LLM phụ.
+- Scope Safety Gate: policy boundary cho scope theo từng intent. `IN_DOMAIN` pass-through; OOD rõ không probe; scope chưa chắc chắn có thể bounded-probe theo `PLAN.md`.
+- `src/agents/Orchestrator.py`: nhận Planner output sau Safety Gate; merge eligibility, verify anchor, kiểm tra Registry/KG, chọn Fast-track/Retrieval và điều phối hậu lane.
+- `src/agents/LegalRetrieval.py`: execution/retrieval sau khi lane đã được chọn; không phải semantic Planner owner.
+- `src/agents/WebSearchAgent.py`, `ConflictResolver.py`: các bước hậu retrieval khi policy cho phép.
 
-- Sửa root-cause tại đúng tầng chịu trách nhiệm; không hardcode riêng câu hỏi mẫu; không thêm logic trùng ở Orchestrator/API/frontend.
-- Không tự thay đổi kiến trúc, API contract, state schema, prompt, model/provider hay thứ tự xử lý nếu chưa phân tích ảnh hưởng và user duyệt.
-- Proactive challenge: nếu đề xuất của user lệch tầng/thừa/thiếu → cảnh báo kèm nguyên nhân + 2–3 phương án, không làm im lặng.
-- Test as you build: sửa module nào → `py_compile`/test targeted module đó ngay.
+Planner chỉ phát hiện candidate; `anchor_candidates` không chứng minh văn bản/provision tồn tại. Orchestrator mới là owner của anchor verification và lane selection. Không dùng `LegalRetrieval.plan_question()` làm entrypoint Planner mới.
 
-## 4. Token & Tool Discipline
+## 3. Cấu trúc repository
 
-- Chỉ đọc file liên quan trực tiếp task; ưu tiên đọc đúng function/vùng code, không dump file.
-- Không `/init`, không quét repo, không grep/glob rộng khi đã biết vị trí; không đọc lại file đã kiểm tra trong task.
-- Không tự spawn subagent; không chạy benchmark/ingestion/build index/build KG khi chưa được yêu cầu.
-- Thiếu thông tin → báo rõ phần chưa xác minh, không tự mở rộng phạm vi.
+```text
+api_server.py        FastAPI bridge
+src/agents/          Planner, Orchestrator, LegalRetrieval, Web, KG access, tracing
+src/graph/           Neo4j/KG construction, loading và materialization
+src/retrieval/       Vector store, reranking và utilities hậu lane
+src/utils/           Prompt và shared utilities
+data/                Metadata, raw/processed documents, chunks, indexes, logs
+docs/                Project documentation
+tests/                Unit/integration tests và offline fixtures
+evaluation/          Benchmark và evaluation artifacts
+scripts/             CLI, ingestion và operational tools
+frontend/            React client
+tools/               Development/support tools
+```
 
-## 5. Testing & Verification
+Nguồn dữ liệu pháp lý chính nằm trong `data/metadata/`, đặc biệt Registry và document relations. Không tự chạy ingestion, build index/KG hoặc benchmark nếu chưa được yêu cầu.
 
-- Ưu tiên targeted tests (vd `pytest tests/test_query_decomposer.py -k multi`); đọc file dữ liệu thật (CSV/JSONL) trước khi viết assertion.
-- Phân biệt rõ lỗi code / lỗi dữ liệu / lỗi môi trường (dịch vụ, index thiếu); không gọi test fail là bug code khi chưa có baseline.
-- Sau mỗi phase báo: file sửa, test đã chạy + kết quả, phần chưa xác minh; không tự chuyển phase khi user duyệt từng bước.
+## 4. Nguyên tắc kiến trúc bất biến
 
-## 6. Legal & Data Integrity
+- Unified Planner gọi Luna một lần mỗi user turn; không thêm LLM call phụ cho clarification, rewrite hoặc route.
+- Planner không verify Registry/KG, không tạo node ID và không chọn lane.
+- Orchestrator không semantic-parse lại query bằng authority cũ.
+- Anchor candidate khác anchor đã verify.
+- Verified anchor + KG node mới được Fast-track; không dùng cosine/reranker threshold để quyết định Fast-track.
+- Anchor thiếu/chưa verify hoặc KG lookup không có node phải fallback Retrieval.
+- Multi-intent xử lý độc lập; một intent OOD không chặn intent hợp lệ khác.
+- Reranker score không được dùng để kết luận OOD.
+- Evidence phải giữ provenance và phân biệt Primary Evidence với Legal Context.
+- Phân biệt ngày ban hành, ngày hiệu lực và thời điểm áp dụng; sửa đổi một phần không đồng nghĩa hết hiệu lực toàn văn.
+- Web là nguồn không tin cậy; phải đối chiếu với nguồn nội bộ/VBPL.
 
-- Không bịa số hiệu văn bản, điều khoản, URL; thiếu căn cứ → báo thiếu rõ (NO_EVIDENCE).
-- Phân biệt ngày ban hành / ngày có hiệu lực / thời điểm áp dụng; sửa đổi một phần ≠ hết hiệu lực toàn bộ.
-- Web là untrusted: đối chiếu với nội bộ/VBPL; không in nội dung `.env` (API key, password) ra chat/log.
+## 5. Engineering rules
 
-## Ngôn ngữ (hard constraint)
+- Sửa root cause tại đúng tầng; không hardcode theo câu hỏi mẫu và không nhân bản logic giữa Orchestrator/API/frontend.
+- Không tự thay đổi kiến trúc, API contract, state schema, prompt, model/provider hoặc thứ tự xử lý khi chưa phân tích ảnh hưởng và được duyệt.
+- Nếu đề xuất lệch tầng, thừa hoặc thiếu, phải nêu rõ nguyên nhân và phương án.
+- Sửa module nào thì chạy `py_compile` hoặc targeted test cho module đó.
+- Khi chưa đủ thông tin, báo phần chưa xác minh thay vì tự mở rộng phạm vi.
 
-Phản hồi cho user chỉ dùng **Tiếng Việt + Tiếng Anh** (thuật ngữ, tên code). Không lẫn ngôn ngữ khác (vd tiếng Trung).
+## 6. Testing và verification
+
+- Ưu tiên targeted/offline tests; phân biệt lỗi code, dữ liệu và môi trường.
+- Không gọi test fail là bug code khi chưa xác định baseline.
+- Sau mỗi phase báo file sửa, test đã chạy/kết quả và phần chưa xác minh.
+- Không tự chuyển phase khi chưa được user duyệt.
+- Test boundary phải kiểm tra đúng ownership và call flow trước khi kiểm tra answer/evidence quality.
+
+## 7. Legal và data integrity
+
+- Không bịa số hiệu văn bản, điều khoản hoặc URL.
+- Thiếu căn cứ phải báo rõ `NO_EVIDENCE`.
+- Không in API key, password hoặc nội dung `.env` ra chat/log.
+
+## Ngôn ngữ
+
+Phản hồi cho user chỉ dùng Tiếng Việt và English (thuật ngữ, tên code). Không dùng ngôn ngữ khác.

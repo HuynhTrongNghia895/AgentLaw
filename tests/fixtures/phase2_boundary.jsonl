@@ -1,0 +1,6 @@
+{"id":"A","query":"Tra cứu Điều 4 Luật Doanh nghiệp 2020 và cho biết quy định về thuế GTGT còn áp dụng không?","expected":"multi_intent"}
+{"id":"B","query":"Hãy giải thích thời tiết hôm nay và cho biết Điều 4 Luật Doanh nghiệp 2020 quy định gì?","expected":"mixed_scope"}
+{"id":"C","query":"Xin chào","follow_up":"Điều 4 Luật Doanh nghiệp 2020 quy định gì?","expected":"conversation"}
+{"id":"E","query":"Điều 4 Luật Doanh nghiệp 2020 quy định gì?","expected":"kg_fallback"}
+{"id":"G","query":"Phân tích quy định về thuế GTGT","expected":"invalid_contract"}
+{"id":"I","query":"Quy định này áp dụng trong trường hợp nào?","expected":"unknown_probe"}
